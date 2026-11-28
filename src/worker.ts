@@ -7,6 +7,7 @@
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
 import { findJob, jobDueAt, jobMinutes, jobsDueAt, type JobDef } from './jobs.js';
+import { GitHubAppError, githubHeaders, githubToken } from './github-app.js';
 
 export interface QueueLike {
   send(body: unknown, options?: { contentType?: 'json'; delaySeconds?: number }): Promise<unknown>;
@@ -18,6 +19,9 @@ export interface Env {
   JOBS_DLQ?: QueueLike;
   JOBS_TOKEN?: string;
   GITHUB_DISPATCH_TOKEN?: string;
+  // GitHub App (both set = App installation tokens win over GITHUB_DISPATCH_TOKEN; src/github-app.ts).
+  GITHUB_APP_ID?: string;
+  GITHUB_APP_PRIVATE_KEY?: string;
   GATEWAY_TOKEN?: string;
   SENTRY_DSN?: string;
 }
@@ -133,23 +137,15 @@ export async function handleScheduled(scheduledTime: number, env: Env): Promise<
   return jobs.length;
 }
 
-function githubHeaders(token: string): Record<string, string> {
-  return {
-    authorization: `Bearer ${token}`,
-    accept: 'application/vnd.github+json',
-    'x-github-api-version': '2022-11-28',
-    'user-agent': 'solo-empire-jobs',
-  };
-}
-
 // Returns true when the target accepted the job.
 export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promise<boolean> {
   const target = job.target;
   if (target.kind === 'github_workflow') {
-    if (!env.GITHUB_DISPATCH_TOKEN) return false;
+    const token = await githubToken(env, target.repo);
+    if (!token) return false;
     const res = await fetch(`https://api.github.com/repos/${target.repo}/actions/workflows/${target.workflow}/dispatches`, {
       method: 'POST',
-      headers: { ...githubHeaders(env.GITHUB_DISPATCH_TOKEN), 'content-type': 'application/json' },
+      headers: { ...githubHeaders(token), 'content-type': 'application/json' },
       body: JSON.stringify(target.inputs ? { ref: target.ref, inputs: target.inputs } : { ref: target.ref }),
       signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
     });
@@ -170,9 +166,11 @@ export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promi
 // http jobs have no run history to read, so they stay parked until the message expires.
 export async function laterRunSucceeded(job: JobDef, message: JobEnvelope, env: Env): Promise<boolean> {
   const target = job.target;
-  if (target.kind !== 'github_workflow' || !env.GITHUB_DISPATCH_TOKEN) return false;
+  if (target.kind !== 'github_workflow') return false;
   const slot = new Date(message.occurred_at);
   if (Number.isNaN(slot.getTime())) return false;
+  const token = await githubToken(env, target.repo);
+  if (!token) return false;
   const url = new URL(`https://api.github.com/repos/${target.repo}/actions/workflows/${target.workflow}/runs`);
   url.searchParams.set('status', 'success');
   url.searchParams.set('branch', target.ref);
@@ -183,7 +181,7 @@ export async function laterRunSucceeded(job: JobDef, message: JobEnvelope, env: 
   url.searchParams.set('per_page', '1');
   const res = await fetch(url.toString(), {
     method: 'GET',
-    headers: githubHeaders(env.GITHUB_DISPATCH_TOKEN),
+    headers: githubHeaders(token),
     signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
   });
   if (!res.ok) return false;
@@ -228,6 +226,12 @@ async function otherParked(env: Env): Promise<boolean> {
   }
 }
 
+// A GitHubAppError message carries only an HTTP status and owner/repo (never a key or token), so
+// it is safe to log; other errors stay unlogged as before.
+function logAppError(queue: string, err: unknown): void {
+  if (err instanceof GitHubAppError) console.warn(`${queue}: ${err.message}`);
+}
+
 async function handleDeadLetters(batch: MessageBatchLike<JobEnvelope>, env: Env): Promise<void> {
   for (const message of batch.messages) {
     const name = message.body?.data?.job;
@@ -240,7 +244,8 @@ async function handleDeadLetters(batch: MessageBatchLike<JobEnvelope>, env: Env)
     let cleared = false;
     try {
       cleared = await laterRunSucceeded(job, message.body, env);
-    } catch {
+    } catch (err) {
+      logAppError('jobs-dlq', err);
       cleared = false;
     }
     if (cleared) {
@@ -286,7 +291,8 @@ export async function handleQueue(batch: MessageBatchLike<JobEnvelope>, env: Env
     let ok = false;
     try {
       ok = await runJob(job, message.body, env);
-    } catch {
+    } catch (err) {
+      logAppError('jobs', err);
       ok = false;
     }
     if (ok) message.ack();

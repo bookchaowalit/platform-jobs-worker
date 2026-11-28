@@ -32,7 +32,11 @@ dead_letter_queue = "jobs-dlq"
 
 # Worker secrets are never stored in this file; set them with `wrangler secret put`:
 #   JOBS_TOKEN             required for POST /enqueue (Infisical /jobs)
-#   GITHUB_DISPATCH_TOKEN  required for github_workflow jobs (Actions: write on the target repos)
+#   GITHUB_APP_ID          GitHub App id; with GITHUB_APP_PRIVATE_KEY it replaces GITHUB_DISPATCH_TOKEN
+#   GITHUB_APP_PRIVATE_KEY GitHub App key, PEM PKCS#8 ("BEGIN PRIVATE KEY"; convert a PKCS#1 key with
+#                          `openssl pkcs8 -topk8 -nocrypt`). Each job gets a token for its own repo only,
+#                          permissions actions: write + metadata: read (src/github-app.ts)
+#   GITHUB_DISPATCH_TOKEN  fallback for github_workflow jobs while the App vars are unset (Actions: write)
 #   GATEWAY_TOKEN          optional, bearer for http jobs routed through the API gateway
 #   SENTRY_DSN             optional, error reporting (unset = off)
 

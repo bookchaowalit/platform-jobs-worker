@@ -32,6 +32,36 @@ Message body = ADR-0008 envelope: `{id,type:"job.<name>.requested",version,occur
 3. Read the workflow for `github.event_name` checks: a dispatch is not a `schedule` event. Give it an input (as `jobs-marts` has `source: jobs-queue`) when the behavior differs.
 4. Replace the workflow's `schedule:` with a comment naming the job, in the same change.
 
+## GitHub credentials
+
+`github_workflow` jobs (dispatch, and the `jobs-dlq` run lookup) authenticate one of two ways:
+
+| Worker secrets set | Token used |
+|---|---|
+| `GITHUB_APP_ID` **and** `GITHUB_APP_PRIVATE_KEY` | GitHub App installation token (wins over the PAT) |
+| neither (or only one of them) | `GITHUB_DISPATCH_TOKEN` (PAT), unchanged behaviour |
+
+With the App (`src/github-app.ts`), the Worker signs an RS256 App JWT with WebCrypto
+(`iat` now−60 s, `exp` now+540 s, `iss` = App id), finds the installation for the job repo's owner
+(`GET /orgs/{owner}/installation`, then `GET /users/{owner}/installation`), and mints a token with
+`POST /app/installations/{id}/access_tokens` down-scoped to **that one repository** and
+`permissions: {actions: write, metadata: read}`. Installation ids and tokens are cached in module
+scope; a token is re-minted once less than 5 minutes of its hour remain.
+
+- `GITHUB_APP_PRIVATE_KEY` must be **PKCS#8** (`-----BEGIN PRIVATE KEY-----`): WebCrypto cannot import
+  PKCS#1. GitHub hands out PKCS#1 (`BEGIN RSA PRIVATE KEY`); convert it once with
+  `openssl pkcs8 -topk8 -nocrypt -in app.pem -out app.pkcs8.pem`. Literal `\n` sequences are read as newlines.
+- The App must be installed on every owner in the job registry, with at least Actions: write.
+- Errors log as `jobs: GitHub App token mint failed for <owner/repo> (HTTP <status>)` (or the
+  installation lookup for `<owner>`); the key, JWT and tokens are never logged. The job retries as
+  before and parks in `jobs-dlq` after 5 tries.
+- A cold isolate costs up to 3 extra subrequests per owner (org lookup, user lookup, mint), well
+  under the 50-per-invocation limit for a batch.
+
+Set them with `wrangler secret put GITHUB_APP_ID` and `wrangler secret put GITHUB_APP_PRIVATE_KEY`
+(store both in Infisical first). Once the App works, delete `GITHUB_DISPATCH_TOKEN`
+(`wrangler secret delete GITHUB_DISPATCH_TOKEN`) and revoke the PAT.
+
 ## Local checks
 
 ```bash
@@ -76,7 +106,7 @@ Smoke: `/enqueue jobs-marts` → `202` → run 41678398137 (`workflow_dispatch`,
 completed `success`; unknown job `404`, no bearer `401`; `/healthz` `200` with `dlq_backlog: 0`.
 
 `GITHUB_DISPATCH_TOKEN` is the existing all-repo fine-grained token (`REGISTRY_EXPORT_GITHUB_TOKEN`).
-Owner item: replace it with a fine-grained token limited to **Actions: write** on the job repos.
+Owner item (2026-11-28): replace it with the GitHub App (see [GitHub credentials](#github-credentials)); the code path is ready and falls back to this token until the App secrets are set.
 
 Rollback: to a version older than the `jobs-dlq` consumer, first `npx wrangler queues consumer remove jobs-dlq solo-empire-jobs` (keeps the queue and its messages; the old code would otherwise run parked jobs again), then `npx wrangler rollback`, then restore the `schedule:` blocks named in the table.
 
