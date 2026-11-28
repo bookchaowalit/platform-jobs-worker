@@ -48,24 +48,55 @@ With the App (`src/github-app.ts`), the Worker signs an RS256 App JWT with WebCr
 `permissions: {actions: write, metadata: read}`. Installation ids and tokens are cached in module
 scope; a token is re-minted once less than 5 minutes of its hour remain. Both caches belong to the
 configured App: a new `GITHUB_APP_ID` or key (a secret update can keep the same isolate) gets a new
-cache, and a call still running for the old App writes only to the old one, and a `401` on a dispatch or run read drops that token so the retry mints a new one.
+cache, and a call still running for the old App writes only to the old one. A `401` on a dispatch
+or run read drops that token, so the retry mints a new one.
 
 - `GITHUB_APP_PRIVATE_KEY` must be **PKCS#8** (`-----BEGIN PRIVATE KEY-----`): WebCrypto cannot import
   PKCS#1. GitHub hands out PKCS#1 (`BEGIN RSA PRIVATE KEY`); convert it once with
   `openssl pkcs8 -topk8 -nocrypt -in app.pem -out app.pkcs8.pem`. Literal `\n` sequences are read as newlines.
-- The App must be installed on every owner in the job registry, with at least Actions: write.
+- The App must be installed for **every repository** in the job registry (see the checklist below), with Actions: write.
 - Errors log as `jobs: GitHub App token mint failed for <owner/repo> (HTTP <status>)` (or the
   installation lookup for `<owner>`); the key, JWT and tokens are never logged. The job retries as
   before and parks in `jobs-dlq` after 5 tries.
 - A cold isolate costs up to 3 extra subrequests per owner (org lookup, user lookup, mint), well
   under the 50-per-invocation limit for a batch.
 
-Set them (store both in Infisical first) with `wrangler secret put GITHUB_APP_ID` and, for the
-key, the whole PEM file on stdin: `npx wrangler secret put GITHUB_APP_PRIVATE_KEY < app.pkcs8.pem`.
-Do not paste the PEM at the interactive prompt: the first newline submits it, only the
-`BEGIN PRIVATE KEY` line is stored, and with the App id set every GitHub job then fails to load the
-key and retries (the App wins over the PAT). Set the key first and the id last. Once the App works, delete `GITHUB_DISPATCH_TOKEN`
-(`wrangler secret delete GITHUB_DISPATCH_TOKEN`) and revoke the PAT.
+### Activation checklist
+
+The App wins over the PAT and there is no per-repository fallback: a repository the App cannot
+mint for retries until its job parks in `jobs-dlq`. So, before `GITHUB_APP_ID` is set:
+
+1. List every target repository: `grep -o "gh('[^']*'" src/jobs.ts | sort -u` (all under
+   `bookchaowalit/` today; `gh()` adds the owner).
+2. Confirm the App is installed on each owner, and, if the installation uses **Only select
+   repositories**, that **every** repository from step 1 is selected. The App's repository
+   permissions must include **Actions: Read and write** (Metadata: read comes with it).
+3. Store `GITHUB_APP_ID` and the PKCS#8 key in Infisical.
+4. Set the key first, as the whole PEM file on stdin:
+   `npx wrangler secret put GITHUB_APP_PRIVATE_KEY < app.pkcs8.pem`. Do not paste the PEM at the
+   interactive prompt: the first newline submits it and only the `BEGIN PRIVATE KEY` line is stored.
+   With only the key set, the Worker still uses the PAT.
+5. Set the id last: `npx wrangler secret put GITHUB_APP_ID`. From now on the App is used.
+6. Smoke: `POST /enqueue` one job per owner, check each run starts (`workflow_dispatch`), and watch
+   `wrangler tail` for `GitHub App ... failed` lines over the next scheduled hour; `/healthz` stays `200`.
+7. Only after a clean day: `npx wrangler secret delete GITHUB_DISPATCH_TOKEN`, then revoke the PAT.
+
+To back out while the PAT is still set: `npx wrangler secret delete GITHUB_APP_ID` (the Worker
+falls back to `GITHUB_DISPATCH_TOKEN` at once).
+
+### Rolling back to a Worker without App support
+
+A Worker version older than this change only reads `GITHUB_DISPATCH_TOKEN`. After step 7 that PAT
+is gone, so a plain rollback dispatches nothing and every GitHub job parks. Before rolling back:
+
+1. Create a working PAT (fine-grained, Actions: write on the job repositories), store it in
+   Infisical `/jobs`, and set it: `npx wrangler secret put GITHUB_DISPATCH_TOKEN`.
+2. Delete the App secrets: `npx wrangler secret delete GITHUB_APP_ID` and
+   `npx wrangler secret delete GITHUB_APP_PRIVATE_KEY` (with them gone, this version already runs
+   on the PAT, so step 1 is proven before the rollback).
+3. Check one `POST /enqueue` dispatch works, then roll back (`npx wrangler rollback`, minding the
+   `jobs-dlq` note under State). If the rolled-back version does not see the new PAT, redeploy
+   that older commit with `npx wrangler deploy` instead, so it runs with the current secrets.
 
 ## Local checks
 
