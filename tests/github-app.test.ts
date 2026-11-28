@@ -288,3 +288,36 @@ test('a 401 on the PAT path changes nothing (no App calls)', async () => {
   assert.equal(gh.minted.length, 0);
   assert.deepEqual(gh.used, [patCredential]);
 });
+
+test('a late mint of the old App never lands in the new App cache (interleaved calls)', async () => {
+  const otherKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const oldEnv = appEnv();
+  const newEnv = appEnv({ GITHUB_APP_ID: '654321', GITHUB_APP_PRIVATE_KEY: otherKey });
+  let releaseOld!: () => void;
+  const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
+  const oldToken = ['fixture', 'old', 'app'].join('-');
+  const newToken = ['fixture', 'new', 'app'].join('-');
+  let newMints = 0;
+  globalThis.fetch = (async (input: string, init: RequestInit = {}) => {
+    const path = new URL(input).pathname;
+    const jwt = (init.headers as Record<string, string>).authorization.replace(/^Bearer /, '');
+    const isOld = decode(jwt.split('.')[1]).iss === appId;
+    if (path.startsWith('/orgs/')) return new Response('{}', { status: 404 });
+    if (path.startsWith('/users/')) {
+      if (isOld) await oldGate; // the old App's lookup answers only after the new App is done
+      return Response.json({ id: isOld ? 111 : 222 });
+    }
+    if (isOld) assert.equal(path, '/app/installations/111/access_tokens', 'the old App uses its own installation id');
+    else { newMints++; assert.equal(path, '/app/installations/222/access_tokens', 'the new App never gets the old id'); }
+    return Response.json({ token: isOld ? oldToken : newToken, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 });
+  }) as typeof fetch;
+
+  const late = installationToken(oldEnv, 'bookchaowalit/a'); // started before the secret update
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(await installationToken(newEnv, 'bookchaowalit/a'), newToken);
+  releaseOld();
+  assert.equal(await late, oldToken, 'the old call still finishes with its own App');
+  assert.equal(await installationToken(newEnv, 'bookchaowalit/a'), newToken, 'the new App cache was not overwritten');
+  assert.equal(await installationToken(newEnv, 'bookchaowalit/b'), newToken);
+  assert.equal(newMints, 2, 'repo a served from the new cache; b minted with installation 222');
+});

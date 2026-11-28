@@ -47,8 +47,8 @@ With the App (`src/github-app.ts`), the Worker signs an RS256 App JWT with WebCr
 `POST /app/installations/{id}/access_tokens` down-scoped to **that one repository** and
 `permissions: {actions: write, metadata: read}`. Installation ids and tokens are cached in module
 scope; a token is re-minted once less than 5 minutes of its hour remain. Both caches belong to the
-configured App: a new `GITHUB_APP_ID` or key (a secret update can keep the same isolate) starts them
-fresh, and a `401` on a dispatch or run read drops that token so the retry mints a new one.
+configured App: a new `GITHUB_APP_ID` or key (a secret update can keep the same isolate) gets a new
+cache, and a call still running for the old App writes only to the old one, and a `401` on a dispatch or run read drops that token so the retry mints a new one.
 
 - `GITHUB_APP_PRIVATE_KEY` must be **PKCS#8** (`-----BEGIN PRIVATE KEY-----`): WebCrypto cannot import
   PKCS#1. GitHub hands out PKCS#1 (`BEGIN RSA PRIVATE KEY`); convert it once with
@@ -60,8 +60,11 @@ fresh, and a `401` on a dispatch or run read drops that token so the retry mints
 - A cold isolate costs up to 3 extra subrequests per owner (org lookup, user lookup, mint), well
   under the 50-per-invocation limit for a batch.
 
-Set them with `wrangler secret put GITHUB_APP_ID` and `wrangler secret put GITHUB_APP_PRIVATE_KEY`
-(store both in Infisical first). Once the App works, delete `GITHUB_DISPATCH_TOKEN`
+Set them (store both in Infisical first) with `wrangler secret put GITHUB_APP_ID` and, for the
+key, the whole PEM file on stdin: `npx wrangler secret put GITHUB_APP_PRIVATE_KEY < app.pkcs8.pem`.
+Do not paste the PEM at the interactive prompt: the first newline submits it, only the
+`BEGIN PRIVATE KEY` line is stored, and with the App id set every GitHub job then fails to load the
+key and retries (the App wins over the PAT). Set the key first and the id last. Once the App works, delete `GITHUB_DISPATCH_TOKEN`
 (`wrangler secret delete GITHUB_DISPATCH_TOKEN`) and revoke the PAT.
 
 ## Local checks

@@ -68,33 +68,34 @@ const encodeJson = (value: unknown) => base64url(new TextEncoder().encode(JSON.s
 
 // Module-scope caches: an isolate serves many requests, and each entry is safe to share.
 let keyCache: { pem: string; key: Promise<CryptoKey> } | null = null;
-const installationCache = new Map<string, number>();
-const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 
-// The App the caches belong to. Changing GITHUB_APP_ID or the key with a secret update can keep
-// the same isolate, so a different App clears them: no token or installation id of the old App.
-let cacheApp: string | null = null;
+// Installation ids and tokens belong to one App (id + key). A secret update can keep the same
+// isolate, so a different App gets a new cache object. Each call takes the object once at its
+// start and writes only to it, so a call of the old App that finishes late cannot put an old
+// token or installation id into the new App's cache.
+interface AppCache {
+  readonly app: string;
+  readonly installations: Map<string, number>;
+  readonly tokens: Map<string, { token: string; expiresAt: number }>;
+}
+let appCache: AppCache | null = null;
 
 export function resetGitHubAppCache(): void {
   keyCache = null;
-  cacheApp = null;
-  installationCache.clear();
-  tokenCache.clear();
+  appCache = null;
 }
 
-function useAppCache(env: GitHubAppEnv): void {
+function cacheFor(env: GitHubAppEnv): AppCache {
   const app = `${env.GITHUB_APP_ID}\n${env.GITHUB_APP_PRIVATE_KEY}`;
-  if (cacheApp !== app) {
-    installationCache.clear();
-    tokenCache.clear();
-    cacheApp = app;
-  }
+  if (appCache?.app !== app) appCache = { app, installations: new Map(), tokens: new Map() };
+  return appCache;
 }
 
 // GitHub rejected this token (401, e.g. revoked before expiry): forget it so the next try mints a
 // new one. Only that exact token is dropped; a newer one minted meanwhile stays.
-export function dropInstallationToken(repo: string, token: string): void {
-  if (tokenCache.get(repo)?.token === token) tokenCache.delete(repo);
+export function dropInstallationToken(env: GitHubAppEnv, repo: string, token: string): void {
+  const tokens = appCache?.app === `${env.GITHUB_APP_ID}\n${env.GITHUB_APP_PRIVATE_KEY}` ? appCache.tokens : null;
+  if (tokens?.get(repo)?.token === token) tokens.delete(repo);
 }
 
 function signingKey(pem: string): Promise<CryptoKey> {
@@ -128,7 +129,7 @@ function appFetch(path: string, jwt: string, init: RequestInit = {}): Promise<Re
 }
 
 // Installation id for an owner: the org endpoint first, then the user endpoint.
-export async function installationId(owner: string, jwt: string): Promise<number> {
+async function installationId(owner: string, jwt: string, installationCache: Map<string, number>): Promise<number> {
   const cached = installationCache.get(owner);
   if (cached !== undefined) return cached;
   const enc = encodeURIComponent(owner);
@@ -143,20 +144,20 @@ export async function installationId(owner: string, jwt: string): Promise<number
 
 // A token for one repository ("owner/name"), cached until 5 minutes before it expires.
 export async function installationToken(env: GitHubAppEnv, repo: string, nowMs = Date.now()): Promise<string> {
-  useAppCache(env);
-  const cached = tokenCache.get(repo);
+  const cache = cacheFor(env);
+  const cached = cache.tokens.get(repo);
   if (cached && cached.expiresAt - nowMs > TOKEN_REFRESH_MARGIN_MS) return cached.token;
   const [owner, name] = repo.split('/');
   if (!owner || !name) throw new GitHubAppError(`not an owner/name repository: ${repo}`);
   const jwt = await appJwt(env.GITHUB_APP_ID!, env.GITHUB_APP_PRIVATE_KEY!, nowMs);
-  const id = await installationId(owner, jwt);
+  const id = await installationId(owner, jwt, cache.installations);
   const res = await appFetch(`/app/installations/${id}/access_tokens`, jwt, {
     method: 'POST',
     body: JSON.stringify({ repositories: [name], permissions: TOKEN_PERMISSIONS }),
   });
   if (!res.ok) {
     // A removed or re-created installation: look it up again next time.
-    if (res.status === 404) installationCache.delete(owner);
+    if (res.status === 404) cache.installations.delete(owner);
     throw new GitHubAppError(`GitHub App token mint failed for ${repo} (HTTP ${res.status})`);
   }
   const body = (await res.json()) as { token?: unknown; expires_at?: unknown };
@@ -164,7 +165,7 @@ export async function installationToken(env: GitHubAppEnv, repo: string, nowMs =
   if (typeof body.token !== 'string' || Number.isNaN(expiresAt)) {
     throw new GitHubAppError(`GitHub App token mint for ${repo} returned no token`);
   }
-  tokenCache.set(repo, { token: body.token, expiresAt });
+  cache.tokens.set(repo, { token: body.token, expiresAt });
   return body.token;
 }
 

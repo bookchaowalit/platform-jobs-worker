@@ -140,7 +140,7 @@ export async function handleScheduled(scheduledTime: number, env: Env): Promise<
 // A 401 on an App installation token means it is no longer valid (revoked early): drop it from the
 // cache so the retry mints a fresh one. The PAT path is unchanged.
 function rejectedToken(res: Response, env: Env, repo: string, token: string): void {
-  if (res.status === 401 && appConfigured(env)) dropInstallationToken(repo, token);
+  if (res.status === 401 && appConfigured(env)) dropInstallationToken(env, repo, token);
 }
 
 // Returns true when the target accepted the job.
