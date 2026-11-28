@@ -71,10 +71,30 @@ let keyCache: { pem: string; key: Promise<CryptoKey> } | null = null;
 const installationCache = new Map<string, number>();
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 
+// The App the caches belong to. Changing GITHUB_APP_ID or the key with a secret update can keep
+// the same isolate, so a different App clears them: no token or installation id of the old App.
+let cacheApp: string | null = null;
+
 export function resetGitHubAppCache(): void {
   keyCache = null;
+  cacheApp = null;
   installationCache.clear();
   tokenCache.clear();
+}
+
+function useAppCache(env: GitHubAppEnv): void {
+  const app = `${env.GITHUB_APP_ID}\n${env.GITHUB_APP_PRIVATE_KEY}`;
+  if (cacheApp !== app) {
+    installationCache.clear();
+    tokenCache.clear();
+    cacheApp = app;
+  }
+}
+
+// GitHub rejected this token (401, e.g. revoked before expiry): forget it so the next try mints a
+// new one. Only that exact token is dropped; a newer one minted meanwhile stays.
+export function dropInstallationToken(repo: string, token: string): void {
+  if (tokenCache.get(repo)?.token === token) tokenCache.delete(repo);
 }
 
 function signingKey(pem: string): Promise<CryptoKey> {
@@ -123,6 +143,7 @@ export async function installationId(owner: string, jwt: string): Promise<number
 
 // A token for one repository ("owner/name"), cached until 5 minutes before it expires.
 export async function installationToken(env: GitHubAppEnv, repo: string, nowMs = Date.now()): Promise<string> {
+  useAppCache(env);
   const cached = tokenCache.get(repo);
   if (cached && cached.expiresAt - nowMs > TOKEN_REFRESH_MARGIN_MS) return cached.token;
   const [owner, name] = repo.split('/');

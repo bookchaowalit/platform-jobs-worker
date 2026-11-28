@@ -203,3 +203,88 @@ test('a mint failure retries the job and logs only the safe message', async () =
   }
   assert.deepEqual(warned, ['jobs: GitHub App token mint failed for bookchaowalit/data-lake-pipelines (HTTP 500)']);
 });
+
+// A mocked GitHub that mints a distinct token per call, records which installation it was for,
+// and answers 401 to any token listed in `revoked`.
+function mintingGitHub(installIds: Record<string, number>) {
+  const minted: { installation: number; token: string }[] = [];
+  const revoked = new Set<string>();
+  const used: string[] = [];
+  globalThis.fetch = (async (input: string, init: RequestInit = {}) => {
+    const path = new URL(input).pathname;
+    const auth = (init.headers as Record<string, string>).authorization.replace(/^Bearer /, '');
+    const iss = path.startsWith('/app/') || path.endsWith('/installation') ? decode(auth.split('.')[1]).iss : null;
+    if (path.endsWith('/installation')) {
+      if (path.startsWith('/orgs/')) return new Response('{}', { status: 404 });
+      return Response.json({ id: installIds[iss] });
+    }
+    const mint = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(path);
+    if (mint) {
+      const token = ['fixture', 'minted', String(minted.length + 1)].join('-');
+      minted.push({ installation: Number(mint[1]), token });
+      return Response.json({ token, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 });
+    }
+    used.push(auth);
+    if (revoked.has(auth)) return new Response('{"message":"Bad credentials"}', { status: 401 });
+    if (path.endsWith('/dispatches')) return new Response(null, { status: 204 });
+    return Response.json({ total_count: 1 });
+  }) as typeof fetch;
+  return { minted, revoked, used };
+}
+
+test('changing the configured App (same isolate) drops the old App tokens and installation ids', async () => {
+  const other = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const gh = mintingGitHub({ [appId]: 111, '654321': 222 });
+  const first = await installationToken(appEnv(), 'bookchaowalit/a');
+  assert.equal(gh.minted[0].installation, 111);
+  // A secret update to a new App id and key, with no resetGitHubAppCache() in between.
+  const second = await installationToken(appEnv({ GITHUB_APP_ID: '654321', GITHUB_APP_PRIVATE_KEY: other }), 'bookchaowalit/a');
+  assert.notEqual(second, first, 'not the old App token');
+  assert.equal(gh.minted[1].installation, 222, 'the installation id is looked up again for the new App');
+  // A key rotation on the same App id also starts fresh.
+  const third = await installationToken(appEnv({ GITHUB_APP_ID: '654321' }), 'bookchaowalit/a');
+  assert.notEqual(third, second);
+  assert.equal(gh.minted.length, 3);
+  // The same App again is served from the cache.
+  assert.equal(await installationToken(appEnv({ GITHUB_APP_ID: '654321' }), 'bookchaowalit/a'), third);
+  assert.equal(gh.minted.length, 3);
+});
+
+test('a 401 drops the rejected App token, so the retry mints a new one (dispatch and DLQ read)', async () => {
+  const gh = mintingGitHub({ [appId]: 111 });
+  const env = appEnv();
+  const first = message(jobEnvelope(marts, 'jobs-marts:r1', new Date(), 'test'));
+  await handleQueue({ queue: 'jobs', messages: [first.m] }, env);
+  assert.equal(first.state.acked, true);
+  const t1 = gh.minted[0].token;
+
+  gh.revoked.add(t1);
+  const rejected = message(jobEnvelope(marts, 'jobs-marts:r2', new Date(), 'test'));
+  await handleQueue({ queue: 'jobs', messages: [rejected.m] }, env);
+  assert.equal(rejected.state.acked, false, 'the 401 attempt is retried');
+  const retried = message(jobEnvelope(marts, 'jobs-marts:r2', new Date(), 'test'));
+  await handleQueue({ queue: 'jobs', messages: [retried.m] }, env);
+  assert.equal(retried.state.acked, true, 'the retry uses a fresh token');
+  const t2 = gh.minted[1].token;
+  assert.deepEqual(gh.used.slice(-2), [t1, t2]);
+
+  gh.revoked.add(t2);
+  const parked = message(jobEnvelope(marts, 'jobs-marts:r3', new Date(), 'jobs-cron'));
+  await handleQueue({ queue: 'jobs-dlq', messages: [parked.m] }, env);
+  assert.equal(parked.state.acked, false);
+  const again = message(jobEnvelope(marts, 'jobs-marts:r3', new Date(), 'jobs-cron'));
+  await handleQueue({ queue: 'jobs-dlq', messages: [again.m] }, env);
+  assert.equal(again.state.acked, true, 'the DLQ read also re-mints after a 401');
+  assert.equal(gh.minted.length, 3);
+});
+
+test('a 401 on the PAT path changes nothing (no App calls)', async () => {
+  const gh = mintingGitHub({});
+  gh.revoked.add(patCredential);
+  const env = appEnv({ GITHUB_APP_ID: undefined, GITHUB_APP_PRIVATE_KEY: undefined });
+  const job = message(jobEnvelope(marts, 'jobs-marts:p', new Date(), 'test'));
+  await handleQueue({ queue: 'jobs', messages: [job.m] }, env);
+  assert.equal(job.state.acked, false);
+  assert.equal(gh.minted.length, 0);
+  assert.deepEqual(gh.used, [patCredential]);
+});

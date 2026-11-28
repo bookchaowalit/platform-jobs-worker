@@ -7,7 +7,7 @@
 import * as Sentry from '@sentry/cloudflare';
 import { sentryOptions } from './sentry.js';
 import { findJob, jobDueAt, jobMinutes, jobsDueAt, type JobDef } from './jobs.js';
-import { GitHubAppError, githubHeaders, githubToken } from './github-app.js';
+import { GitHubAppError, appConfigured, dropInstallationToken, githubHeaders, githubToken } from './github-app.js';
 
 export interface QueueLike {
   send(body: unknown, options?: { contentType?: 'json'; delaySeconds?: number }): Promise<unknown>;
@@ -137,6 +137,12 @@ export async function handleScheduled(scheduledTime: number, env: Env): Promise<
   return jobs.length;
 }
 
+// A 401 on an App installation token means it is no longer valid (revoked early): drop it from the
+// cache so the retry mints a fresh one. The PAT path is unchanged.
+function rejectedToken(res: Response, env: Env, repo: string, token: string): void {
+  if (res.status === 401 && appConfigured(env)) dropInstallationToken(repo, token);
+}
+
 // Returns true when the target accepted the job.
 export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promise<boolean> {
   const target = job.target;
@@ -149,6 +155,7 @@ export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promi
       body: JSON.stringify(target.inputs ? { ref: target.ref, inputs: target.inputs } : { ref: target.ref }),
       signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
     });
+    rejectedToken(res, env, target.repo, token);
     return res.status === 204;
   }
   const token = env[target.tokenSecret];
@@ -184,6 +191,7 @@ export async function laterRunSucceeded(job: JobDef, message: JobEnvelope, env: 
     headers: githubHeaders(token),
     signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
   });
+  rejectedToken(res, env, target.repo, token);
   if (!res.ok) return false;
   const body = (await res.json()) as { total_count?: unknown };
   return typeof body.total_count === 'number' && body.total_count > 0;

@@ -46,7 +46,9 @@ With the App (`src/github-app.ts`), the Worker signs an RS256 App JWT with WebCr
 (`GET /orgs/{owner}/installation`, then `GET /users/{owner}/installation`), and mints a token with
 `POST /app/installations/{id}/access_tokens` down-scoped to **that one repository** and
 `permissions: {actions: write, metadata: read}`. Installation ids and tokens are cached in module
-scope; a token is re-minted once less than 5 minutes of its hour remain.
+scope; a token is re-minted once less than 5 minutes of its hour remain. Both caches belong to the
+configured App: a new `GITHUB_APP_ID` or key (a secret update can keep the same isolate) starts them
+fresh, and a `401` on a dispatch or run read drops that token so the retry mints a new one.
 
 - `GITHUB_APP_PRIVATE_KEY` must be **PKCS#8** (`-----BEGIN PRIVATE KEY-----`): WebCrypto cannot import
   PKCS#1. GitHub hands out PKCS#1 (`BEGIN RSA PRIVATE KEY`); convert it once with
