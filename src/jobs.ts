@@ -72,11 +72,13 @@ export const JOBS: readonly JobDef[] = [
   // Uptime Worker watchdog, hourly at :49, offset from its own GitHub schedule at :17 (which stays, so the
   // watchdog does not depend on Cloudflare alone). GitHub skipped ~10 h of hourly runs on 2026-11-16.
   { name: 'monitor-watchdog', cron: '49 * * * *', target: gh('platform-uptime-worker', 'watchdog.yml') },
-  // AI gateway fallback watch (platform-ai-gateway-api SPEC-005): hourly at :12, Telegram when the gateway
-  // answered on its Groq fallback in the last hour (OpenAI failing over).
-  { name: 'ai-fallback-watch', cron: '12 * * * *', target: gh('platform-ai-gateway-api', 'fallback-watch.yml', { mode: 'activity', source: 'jobs-queue' }) },
-  // Weekly Groq path probe, Monday 08:42 Bangkok: real Groq key + unreachable primary; Telegram when it fails.
-  { name: 'ai-fallback-probe', cron: '42 1 * * 1', target: gh('platform-ai-gateway-api', 'fallback-watch.yml', { mode: 'probe', source: 'jobs-queue' }) },
+  // AI gateway fallback watch (platform-ai-gateway-api SPEC-005): hourly at :12, Telegram for every run that
+  // went to the fallback since the previous slot (the primary failing over). The watcher reads from the
+  // previous :12 slot, so keep its SLOT_MINUTE in step with this minute.
+  { name: 'ai-fallback-watch', cron: '12 * * * *', target: gh('platform-ai-gateway-api', 'fallback-watch.yml', { source: 'jobs-queue' }) },
+  // Weekly fallback path check, Monday 08:42 Bangkok, in its own workflow so a DLQ entry of one job is
+  // never cleared by a later success of the other.
+  { name: 'ai-fallback-probe', cron: '42 1 * * 1', target: gh('platform-ai-gateway-api', 'fallback-probe.yml', { source: 'jobs-queue' }) },
 ];
 
 const PARSED = new Map(JOBS.filter((job) => job.cron).map((job) => [job.name, parseCron(job.cron as string)]));
