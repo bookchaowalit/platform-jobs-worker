@@ -132,6 +132,8 @@ Watched by the uptime Worker as `jobs-worker`.
 | `intake-relay` | `53 * * * *` | platform-intake-api `relay-outbox.yml` (input `source=jobs-queue`) | 2026-11-04 |
 | `event-notifier` | `58 * * * *` | platform-event-notifier `notify.yml` (input `source=jobs-queue`) | 2026-11-04 |
 | `vuln-digest` | `17 1 * * *` | platform-vuln-digest `digest.yml` (new, no inputs) | 2026-11-04 |
+| `ai-fallback-watch` | `12 * * * *` | platform-ai-gateway-api `fallback-watch.yml` (inputs `mode=activity`, `source=jobs-queue`) | 2026-11-29 (new) |
+| `ai-fallback-probe` | `42 1 * * 1` | platform-ai-gateway-api `fallback-watch.yml` (inputs `mode=probe`, `source=jobs-queue`) | 2026-11-29 (new) |
 
 Kept on the GitHub cron on purpose: life-dashboard-web `autopilot.yml` (a dispatch skips the
 `AUTOPILOT_ENABLED` gate and defaults to dry-run) and platform-ops-cli `ci-runner-failover.yml`
