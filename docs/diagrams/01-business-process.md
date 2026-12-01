@@ -2,7 +2,7 @@
 
 platform-jobs-worker (`solo-empire-jobs`) คือ Cloudflare Worker ของ queue plane ตาม ADR-0008 ที่รับ cron ทุกนาทีและ `POST /enqueue` ใส่งานลงคิว `jobs` แล้ว consumer สั่ง GitHub `workflow_dispatch` ให้ workflow ของ repo อื่น พร้อม retry และพักงานที่ล้มเหลวไว้ใน `jobs-dlq` ซึ่งทำให้ `/healthz` ตอบ 503 และ uptime Worker แจ้งเตือน Telegram ผู้ใช้คือ owner และระบบ data/ops ที่ต้องการ scheduler ที่ไม่พึ่ง GitHub cron
 
-Last reviewed: 2026-11-27 · commit `6a72fee`
+Last reviewed 2026-12-02
 
 ## As-Is (จากโค้ดวันนี้)
 
@@ -27,7 +27,7 @@ flowchart TD
   NEWER -->|yes| CLEAR
   NEWER -->|no| WAIT["retry later 15 min to 6 h; resend to jobs-dlq before 18 h age"]
   WAIT --> DLQ
-  DLQ --> HEALTH["GET /healthz: 503 while jobs-dlq has messages; 200 with dlq_backlog null when the backlog cannot be read"]
+  DLQ --> HEALTH["GET /healthz returns 200 for a verified empty DLQ and 503 when jobs are parked or metrics are unavailable"]
   HEALTH --> UPT["uptime Worker target jobs-worker, Telegram alert, likely after consecutive failed checks [ต้องยืนยัน: อยู่นอก repo นี้]"]
 ```
 

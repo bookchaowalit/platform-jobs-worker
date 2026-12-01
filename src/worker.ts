@@ -106,15 +106,16 @@ async function handleEnqueue(request: Request, env: Env): Promise<Response> {
 }
 
 async function handleHealth(env: Env): Promise<Response> {
-  let dlqBacklog: number | null = null;
   try {
-    dlqBacklog = env.JOBS_DLQ?.metrics ? (await env.JOBS_DLQ.metrics()).backlogCount : null;
+    const backlog = (await env.JOBS_DLQ?.metrics?.())?.backlogCount;
+    if (typeof backlog === 'number' && Number.isSafeInteger(backlog) && backlog >= 0) {
+      const ok = backlog === 0;
+      return json({ ok, dlq_backlog: backlog }, ok ? 200 : 503);
+    }
   } catch {
-    dlqBacklog = null;
+    // Report unavailable metrics without exposing the upstream error.
   }
-  // A parked job means a failed job: answer 503 so the uptime Worker alerts on Telegram.
-  if (dlqBacklog !== null && dlqBacklog > 0) return json({ ok: false, dlq_backlog: dlqBacklog }, 503);
-  return json({ ok: true, dlq_backlog: dlqBacklog });
+  return json({ ok: false, dlq_backlog: null }, 503);
 }
 
 export async function handleRequest(request: Request, env: Env): Promise<Response> {

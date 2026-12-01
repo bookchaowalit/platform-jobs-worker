@@ -147,6 +147,25 @@ test('/healthz answers 503 when the DLQ holds parked jobs', async () => {
   assert.deepEqual(await bad.json(), { ok: false, dlq_backlog: 2 });
 });
 
+test('/healthz answers 503 when the DLQ backlog is unknown', async (t) => {
+  const queue = { async send() { return null; } };
+  const cases: [string, Env['JOBS_DLQ']][] = [
+    ['missing binding', undefined],
+    ['missing metrics method', queue],
+    ['metrics error', { ...queue, async metrics() { throw new Error('synthetic upstream error'); } }],
+    ['missing backlog count', { ...queue, async metrics() { return {} as { backlogCount: number }; } }],
+    ['invalid backlog count', { ...queue, async metrics() { return { backlogCount: -1 }; } }],
+  ];
+  for (const [label, binding] of cases) {
+    await t.test(label, async () => {
+      const { env } = makeEnv({ JOBS_DLQ: binding });
+      const response = await handleRequest(new Request('https://jobs.example.com/healthz'), env);
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { ok: false, dlq_backlog: null });
+    });
+  }
+});
+
 // jobs-dlq consumer: a parked job clears itself once a later run of the same job has succeeded.
 test('DLQ consumer acks a parked job once a later run of the same workflow succeeded', async () => {
   const calls: { url: string; init: RequestInit }[] = [];
