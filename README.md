@@ -20,7 +20,7 @@ POST /enqueue ───┴─► queue `jobs` ─► consumer (retry) ──┤
 | `scheduled` | One every-minute trigger (Workers Free allows 5 cron triggers per account). Each minute, `src/cron.ts` matches every job's own UTC cron and enqueues the due jobs. Message id = `<job>:<slot ISO time>`. |
 | `POST /enqueue` | Bearer `JOBS_TOKEN`; body `{"job":"<name>"}`. Only jobs in the registry are accepted (`404 unknown_job`), so it can never call an arbitrary URL. `202 {"queued":true,"id":...}`. |
 | `queue` (`jobs`) | Runs the job target. `github_workflow`: `POST /repos/{repo}/actions/workflows/{wf}/dispatches` with the job's `inputs`, ack on `204`. `http`: POST the envelope with a bearer and `idempotency-key`, ack on 2xx. Otherwise retry after 60 s × attempt; after 5 retries → `jobs-dlq`. |
-| `queue` (`jobs-dlq`) | Never runs a job again. On arrival, then after half the parked slot's age (15 min to 6 h), it reads the workflow's runs (`event=workflow_dispatch`, `status=success`, the job's `ref`, `created>=` the slot; a workflow's own GitHub schedule is no proof the queue dispatch works) and acks the message once one exists, so the alert clears by itself. A parked slot is also dropped once a newer scheduled slot of the same job is over 1 h old: that slot was either dispatched (the path works again) or is parked itself and carries the alert, so each failing job keeps about an hour of slots, not one per slot. It is dropped only while `jobs-dlq` holds other messages: the last parked message never goes on the schedule alone (a stopped cron or stuck `jobs` queue would turn `/healthz` green). Until then it stays parked; a copy whose next recheck would land past 18 h of age is sent to `jobs-dlq` again before queue retention (24 h on Workers Free) can drop it, so `/healthz` never turns green on an unresolved job. An `http` job has no run history and stays until purged or superseded; a job no longer in the registry is dropped. |
+| `queue` (`jobs-dlq`) | Reads run history on arrival and on a 15 min to 6 h recheck. A successful `workflow_dispatch` for the same workflow and ref, created at or after the parked slot, clears that slot. Unresolved slots stay parked. Before a retry could pass 18 h of the current message's age, the consumer sends a fresh copy to preserve it across the 24 h Free plan retention limit. HTTP jobs stay parked until an operator clears them. The consumer drops jobs removed from the registry. |
 | `GET /healthz` | Returns `200 {"ok":true,"dlq_backlog":0}` when the dead-letter queue is empty. Returns `503` with `ok:false` and the count when `jobs-dlq` holds messages, or with `dlq_backlog:null` when the count is unavailable. The uptime Worker (`jobs-worker` target) uses this status for Telegram alerts. |
 
 Message body = ADR-0008 envelope: `{id,type:"job.<name>.requested",version,occurred_at,producer,correlation_id,causation_id,data:{job}}`.
@@ -105,6 +105,14 @@ npm ci
 npm test
 npm run typecheck
 ```
+
+The tests run the Wrangler dry-run bundle on a local workerd instance. The queue test uses an
+in-process GitHub stub and one retry to verify dispatch, dead-letter routing, backlog health, and
+recovery. The deployment uses five retries. The local test uses no Cloudflare account or GitHub
+credentials.
+
+Multiple slots can accumulate during a sustained outage. Use the DLQ backlog and oldest-message
+metrics to track unresolved work and its queue operation cost.
 
 ## State (2026-11-03)
 

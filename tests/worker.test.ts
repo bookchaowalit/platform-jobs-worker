@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, test } from 'node:test';
 import { parseCron } from '../src/cron.js';
 import { JOBS } from '../src/jobs.js';
-import { DLQ_LATER_SLOT_GRACE_MS, DLQ_MAX_RECHECK_SECONDS, hasLaterSlot, DLQ_MIN_RECHECK_SECONDS, DLQ_RESEND_AFTER_MS, dlqRecheckDelay, handleQueue, handleRequest, handleScheduled, jobEnvelope, type Env, type JobEnvelope, type MessageLike } from '../src/worker.js';
+import { DLQ_MAX_RECHECK_SECONDS, DLQ_MIN_RECHECK_SECONDS, DLQ_RESEND_AFTER_MS, dlqRecheckDelay, handleQueue, handleRequest, handleScheduled, jobEnvelope, type Env, type JobEnvelope, type MessageLike } from '../src/worker.js';
 
 // Test-only fixtures; not real credentials.
 const jobsCredential = ['fixture', 'jobs', 'value'].join('-');
@@ -279,41 +279,33 @@ test('DLQ consumer re-parks an unresolved job before queue retention can drop it
   assert.equal(stuck.state.retryDelay, DLQ_MIN_RECHECK_SECONDS);
 });
 
-test('hasLaterSlot finds a newer scheduled slot that is past the grace period', () => {
-  const now = Date.parse('2026-11-26T12:00:00Z');
-  // jobs-marts runs at :47 every 2 h.
-  assert.equal(hasLaterSlot(marts, new Date('2026-11-26T08:47:00Z'), now), true, '10:47 is past and over 1 h old');
-  assert.equal(hasLaterSlot(marts, new Date('2026-11-26T10:47:00Z'), now), false, 'no later slot yet');
-  assert.equal(hasLaterSlot(marts, new Date('2026-11-26T08:47:00Z'), Date.parse('2026-11-26T11:00:00Z')), false, '10:47 is still inside the grace period');
-  const weekly = JOBS.find((j) => j.name === 'polyglot-bench')!;
-  assert.equal(hasLaterSlot(weekly, new Date('2026-11-23T02:00:00Z'), now), false, 'next weekly slot is days away');
-  assert.equal(hasLaterSlot(weekly, new Date('2026-11-02T02:00:00Z'), now), true, 'an older weekly slot has a newer one');
-  assert.equal(hasLaterSlot({ name: 'manual-only', target: marts.target }, new Date('2026-11-01T00:00:00Z'), now), false, 'no cron, no later slot');
-  assert.ok(DLQ_LATER_SLOT_GRACE_MS >= 3600_000);
-});
+test('DLQ retains an unresolved job when another workflow in the batch recovers', async () => {
+  const news = JOBS.find((job) => job.name === 'news-marts')!;
+  const oldSlot = new Date(Date.now() - 14 * 3600_000);
+  oldSlot.setUTCMinutes(47, 0, 0);
+  const unresolved = message(jobEnvelope(marts, 'jobs-marts:old', oldSlot, 'jobs-cron'));
+  const resolved = message(jobEnvelope(news, 'news-marts:recent', new Date(), 'jobs-cron'));
+  const calls: string[] = [];
+  globalThis.fetch = (async (url: string) => {
+    const workflow = new URL(url).pathname;
+    calls.push(workflow);
+    return Response.json({ total_count: workflow.endsWith('/news-marts.yml/runs') ? 1 : 0 });
+  }) as typeof fetch;
 
-test('DLQ consumer drops a parked slot once a newer scheduled slot is past (it carries the alert)', async () => {
-  let fetched = 0;
-  globalThis.fetch = (async () => { fetched++; return Response.json({ total_count: 0 }); }) as typeof fetch;
-  const slot = new Date(Date.now() - 6 * 3600_000);
-  slot.setUTCMinutes(47, 0, 0);
-  const body = jobEnvelope(marts, `jobs-marts:${slot.toISOString()}`, slot, 'jobs-cron');
-  const dlq = (backlogCount: number | Error) => ({
-    async send() { return null; },
-    async metrics() { if (backlogCount instanceof Error) throw backlogCount; return { backlogCount }; },
+  // While the batch is being handled both messages are still counted as unacknowledged.
+  const { env } = makeEnv({
+    JOBS_DLQ: {
+      async send() { throw new Error('young messages should not be re-parked'); },
+      async metrics() { return { backlogCount: 2 }; },
+    },
   });
-  const { m, state } = message(body, 3);
-  await handleQueue({ queue: 'jobs-dlq', messages: [m] }, makeEnv({ JOBS_DLQ: dlq(3) }).env);
-  assert.equal(state.acked, true, 'other parked messages keep /healthz at 503');
-  assert.equal(state.retryDelay, undefined);
+  await handleQueue({ queue: 'jobs-dlq', messages: [unresolved.m, resolved.m] }, env);
 
-  // The last parked message is never dropped on the schedule alone: a stopped cron or a stuck
-  // `jobs` queue would otherwise turn /healthz green without any run.
-  const alone = message(body, 3);
-  await handleQueue({ queue: 'jobs-dlq', messages: [alone.m] }, makeEnv({ JOBS_DLQ: dlq(1) }).env);
-  assert.equal(alone.state.acked, false);
-  assert.ok((alone.state.retryDelay ?? 0) >= 2 * 3600, "rechecked by age as usual");
-  const unknown = message(body, 3);
-  await handleQueue({ queue: 'jobs-dlq', messages: [unknown.m] }, makeEnv({ JOBS_DLQ: dlq(new Error('metrics down')) }).env);
-  assert.equal(unknown.state.acked, false, 'no backlog reading, no drop');
+  assert.deepEqual(calls, [
+    '/repos/bookchaowalit/data-lake-pipelines/actions/workflows/jobs-marts.yml/runs',
+    '/repos/bookchaowalit/data-lake-pipelines/actions/workflows/news-marts.yml/runs',
+  ]);
+  assert.equal(resolved.state.acked, true);
+  assert.equal(unresolved.state.acked, false, 'an unrelated recovery leaves the original incident parked');
+  assert.equal(unresolved.state.retryDelay, DLQ_MAX_RECHECK_SECONDS);
 });

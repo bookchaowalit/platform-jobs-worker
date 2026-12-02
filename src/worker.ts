@@ -4,9 +4,7 @@
 // same workflow has succeeded, and keeps it (so /healthz stays 503) until then, re-parking a copy
 // before queue retention could drop it.
 
-import * as Sentry from '@sentry/cloudflare';
-import { sentryOptions } from './sentry.js';
-import { findJob, jobDueAt, jobMinutes, jobsDueAt, type JobDef } from './jobs.js';
+import { findJob, jobsDueAt, type JobDef } from './jobs.js';
 import { GitHubAppError, appConfigured, dropInstallationToken, githubHeaders, githubToken } from './github-app.js';
 
 export interface QueueLike {
@@ -171,7 +169,7 @@ export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promi
 }
 
 // True when a run of the job's workflow on its ref, created at or after the parked slot, succeeded.
-// http jobs have no run history to read, so they stay parked until the message expires.
+// HTTP jobs have no run history to read and stay parked until an operator clears them.
 export async function laterRunSucceeded(job: JobDef, message: JobEnvelope, env: Env): Promise<boolean> {
   const target = job.target;
   if (target.kind !== 'github_workflow') return false;
@@ -198,41 +196,11 @@ export async function laterRunSucceeded(job: JobDef, message: JobEnvelope, env: 
   return typeof body.total_count === 'number' && body.total_count > 0;
 }
 
-// A newer scheduled slot this old has either been dispatched (the queue dispatch works again) or
-// is parked itself and carries the alert, so the older parked slot is redundant, but it is only
-// dropped while other messages stay parked (otherParked).
-export const DLQ_LATER_SLOT_GRACE_MS = 3600_000;
-// Bounds the minute scan; a weekly job always has a newer slot within 8 days.
-const LATER_SLOT_SCAN_MS = 8 * 86400_000;
-
-export function hasLaterSlot(job: JobDef, slot: Date, now = Date.now()): boolean {
-  const until = Math.min(now - DLQ_LATER_SLOT_GRACE_MS, slot.getTime() + LATER_SLOT_SCAN_MS);
-  const first = Math.floor(slot.getTime() / 60_000) * 60_000 + 60_000;
-  const minutes = jobMinutes(job);
-  if (minutes.size === 0) return false;
-  for (let t = first; t <= until; t += 60_000) {
-    // Only build a Date on minutes the cron can match (Workers Free: 10 ms CPU per invocation).
-    if (minutes.has((t / 60_000) % 60) && jobDueAt(job, new Date(t))) return true;
-  }
-  return false;
-}
-
 export function dlqRecheckDelay(occurredAt: string, now = Date.now()): number {
   const slot = Date.parse(occurredAt);
   if (Number.isNaN(slot)) return DLQ_MAX_RECHECK_SECONDS;
   const half = Math.floor((now - slot) / 2000);
   return Math.min(DLQ_MAX_RECHECK_SECONDS, Math.max(DLQ_MIN_RECHECK_SECONDS, half));
-}
-
-// True when jobs-dlq holds messages besides this one, so dropping it cannot turn /healthz green.
-// A later slot on the schedule is no proof by itself: the cron or the `jobs` queue may be stuck.
-async function otherParked(env: Env): Promise<boolean> {
-  try {
-    const metrics = env.JOBS_DLQ?.metrics ? await env.JOBS_DLQ.metrics() : null;
-    return metrics !== null && metrics.backlogCount > 1;
-  } catch {
-    return false;
-  }
 }
 
 // A GitHubAppError message carries only an HTTP status and owner/repo (never a key or token), so
@@ -259,12 +227,6 @@ async function handleDeadLetters(batch: MessageBatchLike<JobEnvelope>, env: Env)
     }
     if (cleared) {
       console.log('jobs-dlq: cleared, a later run succeeded', message.body.id);
-      message.ack();
-      continue;
-    }
-    const slot = new Date(message.body.occurred_at);
-    if (!Number.isNaN(slot.getTime()) && hasLaterSlot(job, slot) && (await otherParked(env))) {
-      console.log('jobs-dlq: superseded by a newer slot', message.body.id);
       message.ack();
       continue;
     }
@@ -308,21 +270,3 @@ export async function handleQueue(batch: MessageBatchLike<JobEnvelope>, env: Env
     else message.retry({ delaySeconds: RETRY_DELAY_SECONDS * message.attempts });
   }
 }
-
-interface ScheduledControllerLike {
-  readonly cron: string;
-  readonly scheduledTime: number;
-}
-
-// Uncaught errors reach Sentry when SENTRY_DSN is set (errors only; see src/sentry.ts).
-export default Sentry.withSentry((env: Env) => sentryOptions(env), {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return handleRequest(request, env);
-  },
-  async scheduled(controller: ScheduledControllerLike, env: Env): Promise<void> {
-    await handleScheduled(controller.scheduledTime, env);
-  },
-  queue(batch: MessageBatchLike<JobEnvelope>, env: Env): Promise<void> {
-    return handleQueue(batch, env);
-  },
-});
