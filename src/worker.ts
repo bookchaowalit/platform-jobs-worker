@@ -1,11 +1,19 @@
 // Job queue Worker (ADR-0008 queue plane). Schedulers only enqueue; this Worker's queue consumer
 // runs each job's target with retries, and after max_retries the message moves to jobs-dlq.
-// The jobs-dlq consumer never runs a job again: it clears a parked job once a later run of the
-// same workflow has succeeded, and keeps it (so /healthz stays 503) until then, re-parking a copy
-// before queue retention could drop it.
+// The DLQ consumer hands failed slots to durable job state. The cron checks a saved run receipt
+// for recovery. When capture is unavailable, the consumer retries and refreshes the parked message
+// before queue retention can remove it.
 
 import { findJob, jobsDueAt, type JobDef } from './jobs.js';
 import { GitHubAppError, appConfigured, dropInstallationToken, githubHeaders, githubToken } from './github-app.js';
+import type { DispatchReceipt } from './dlq-state.js';
+
+export interface DlqRecovery {
+  outstandingCount(): Promise<number>;
+  rememberFailure(jobName: string, slot: number): Promise<void>;
+  rememberDispatch(jobName: string, receipt: DispatchReceipt): Promise<void>;
+  recheckDue(): Promise<void>;
+}
 
 export interface QueueLike {
   send(body: unknown, options?: { contentType?: 'json'; delaySeconds?: number }): Promise<unknown>;
@@ -15,6 +23,9 @@ export interface QueueLike {
 export interface Env {
   JOBS_QUEUE: QueueLike;
   JOBS_DLQ?: QueueLike;
+  DLQ_STATE?: { getByName(name: string): DlqRecovery };
+  DLQ_STATE_REQUIRED?: string;
+  DLQ_CAPTURE_ENABLED?: string;
   JOBS_TOKEN?: string;
   GITHUB_DISPATCH_TOKEN?: string;
   // GitHub App (both set = App installation tokens win over GITHUB_DISPATCH_TOKEN; src/github-app.ts).
@@ -49,6 +60,17 @@ export const DLQ_RESEND_AFTER_MS = 18 * 3600_000;
 export const DLQ_QUEUE = 'jobs-dlq';
 export const TARGET_TIMEOUT_MS = 15_000;
 const MAX_BODY_BYTES = 4 * 1024;
+const RECEIPT_API_VERSION = '2026-03-10';
+
+function recoveryState(env: Env): DlqRecovery | undefined {
+  const state = env.DLQ_STATE?.getByName('jobs');
+  if (!state && env.DLQ_STATE_REQUIRED === 'true') throw new Error('DLQ state binding unavailable');
+  return state;
+}
+
+function validCount(count: unknown): count is number {
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0;
+}
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -104,16 +126,25 @@ async function handleEnqueue(request: Request, env: Env): Promise<Response> {
 }
 
 async function handleHealth(env: Env): Promise<Response> {
+  let backlog: number | null = null;
   try {
-    const backlog = (await env.JOBS_DLQ?.metrics?.())?.backlogCount;
-    if (typeof backlog === 'number' && Number.isSafeInteger(backlog) && backlog >= 0) {
-      const ok = backlog === 0;
-      return json({ ok, dlq_backlog: backlog }, ok ? 200 : 503);
-    }
+    const count = (await env.JOBS_DLQ?.metrics?.())?.backlogCount;
+    if (validCount(count)) backlog = count;
   } catch {
-    // Report unavailable metrics without exposing the upstream error.
+    // Keep the queue count unknown when metrics are unavailable.
   }
-  return json({ ok: false, dlq_backlog: null }, 503);
+  if (!env.DLQ_STATE && env.DLQ_STATE_REQUIRED !== 'true') {
+    return json({ ok: backlog === 0, dlq_backlog: backlog }, backlog === 0 ? 200 : 503);
+  }
+  let unresolved: number | null = null;
+  try {
+    const count = await recoveryState(env)?.outstandingCount();
+    if (validCount(count)) unresolved = count;
+  } catch {
+    // Keep the durable count unknown when the binding or storage is unavailable.
+  }
+  const ok = backlog === 0 && unresolved === 0;
+  return json({ ok, dlq_backlog: backlog, unresolved_jobs: unresolved }, ok ? 200 : 503);
 }
 
 export async function handleRequest(request: Request, env: Env): Promise<Response> {
@@ -133,6 +164,7 @@ export async function handleScheduled(scheduledTime: number, env: Env): Promise<
   for (const job of jobs) {
     await env.JOBS_QUEUE.send(jobEnvelope(job, `${job.name}:${slot.toISOString()}`, slot, 'jobs-cron'), { contentType: 'json' });
   }
+  await recoveryState(env)?.recheckDue();
   return jobs.length;
 }
 
@@ -148,14 +180,32 @@ export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promi
   if (target.kind === 'github_workflow') {
     const token = await githubToken(env, target.repo);
     if (!token) return false;
+    const state = recoveryState(env);
+    const headers: Record<string, string> = { ...githubHeaders(token), 'content-type': 'application/json' };
+    if (state) headers['x-github-api-version'] = RECEIPT_API_VERSION;
     const res = await fetch(`https://api.github.com/repos/${target.repo}/actions/workflows/${target.workflow}/dispatches`, {
       method: 'POST',
-      headers: { ...githubHeaders(token), 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify(target.inputs ? { ref: target.ref, inputs: target.inputs } : { ref: target.ref }),
       signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
     });
     rejectedToken(res, env, target.repo, token);
-    return res.status === 204;
+    if (res.status === 204) return true;
+    if (!state || res.status !== 200) return false;
+    try {
+      const body = (await res.json()) as { workflow_run_id?: unknown } | null;
+      const runId = body?.workflow_run_id;
+      const slot = Date.parse(message.occurred_at);
+      if (validCount(runId) && runId > 0 && Number.isSafeInteger(slot)) {
+        await state.rememberDispatch(job.name, { slot, runId });
+      } else {
+        console.warn('jobs: accepted dispatch has no usable recovery receipt', job.name);
+      }
+    } catch {
+      console.warn('jobs: accepted dispatch receipt unavailable', job.name);
+    }
+    // GitHub accepted the dispatch. A lost receipt leaves recovery pending.
+    return true;
   }
   const token = env[target.tokenSecret];
   if (!token) return false;
@@ -166,6 +216,29 @@ export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promi
     signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
   });
   return res.ok;
+}
+
+export async function runReceiptSucceeded(job: JobDef, runId: number, env: Env): Promise<boolean> {
+  const target = job.target;
+  if (target.kind !== 'github_workflow') return false;
+  const token = await githubToken(env, target.repo);
+  if (!token) return false;
+  const response = await fetch(`https://api.github.com/repos/${target.repo}/actions/runs/${runId}`, {
+    headers: githubHeaders(token),
+    signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
+  });
+  rejectedToken(response, env, target.repo, token);
+  if (!response.ok) return false;
+  const run = (await response.json()) as {
+    id?: unknown; path?: unknown; head_branch?: unknown; event?: unknown; status?: unknown; conclusion?: unknown;
+  } | null;
+  return run?.id === runId
+    && typeof run.path === 'string'
+    && run.path.split('@', 1)[0] === `.github/workflows/${target.workflow}`
+    && run.head_branch === target.ref
+    && run.event === 'workflow_dispatch'
+    && run.status === 'completed'
+    && run.conclusion === 'success';
 }
 
 // True when a run of the job's workflow on its ref, created at or after the parked slot, succeeded.
@@ -218,15 +291,24 @@ async function handleDeadLetters(batch: MessageBatchLike<JobEnvelope>, env: Env)
       message.ack();
       continue;
     }
-    let cleared = false;
+    let canAck = false;
     try {
-      cleared = await laterRunSucceeded(job, message.body, env);
+      const state = recoveryState(env);
+      if (state) {
+        if (env.DLQ_CAPTURE_ENABLED !== 'false') {
+          const slot = Date.parse(message.body.occurred_at);
+          if (!Number.isSafeInteger(slot)) throw new Error('missing DLQ slot time');
+          await state.rememberFailure(job.name, slot);
+          canAck = true;
+        }
+      } else if (await laterRunSucceeded(job, message.body, env)) {
+        console.log('jobs-dlq: cleared, a later run succeeded', message.body.id);
+        canAck = true;
+      }
     } catch (err) {
       logAppError('jobs-dlq', err);
-      cleared = false;
     }
-    if (cleared) {
-      console.log('jobs-dlq: cleared, a later run succeeded', message.body.id);
+    if (canAck) {
       message.ack();
       continue;
     }

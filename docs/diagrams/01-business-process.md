@@ -4,7 +4,7 @@ platform-jobs-worker (`solo-empire-jobs`) คือ Cloudflare Worker ของ 
 
 Last reviewed 2026-12-02
 
-## As-Is (จากโค้ดวันนี้)
+## As-Is ของรุ่นก่อนมีที่เก็บสถานะถาวร
 
 ```mermaid
 flowchart TD
@@ -40,21 +40,36 @@ Sources: `src/worker.ts` (`handleScheduled`, `handleRequest`, `handleEnqueue`, `
 - DLQ ไม่รันงานซ้ำเลย: ตรวจจาก run history ของ workflow เท่านั้น; งานชนิด `http` ถ้ามีในอนาคตจะไม่มี run history จึงไม่ถูกเคลียร์ด้วยหลักฐานการรัน และ consumer จะ re-park สำเนาใหม่ก่อนครบอายุ งานจึงค้างต่อเนื่องจนกว่าจะถูก purge, ถูกแทนที่ด้วย slot ใหม่ตามเงื่อนไข หรือถูกถอดจาก registry
 - ตาราง "State" ใน `README.md` (ปรับล่าสุด 2026-11-03/17) ไม่ครบเท่า registry: ไม่มี wiki-pageviews, open-feeds, finance-relay-*, security-signals (ดู G2)
 
-## To-Be (ไม่มี)
+## To-Be บนสาขารีวิว
 
-ไม่มี To-Be ที่เขียนไว้: `README.md` มีเฉพาะ known gap สองข้อและ owner item เรื่องจำกัดสิทธิ์ token ไม่มี spec/ADR ใน repo นี้ที่กำหนดสถานะเป้าหมายของกระบวนการ (ADR-0008 อยู่ใน `architecture-docs` ไม่ได้อ่านในรอบนี้)
+```mermaid
+flowchart TD
+  JOBS["jobs"] --> POST["Dispatch to registered GitHub workflow"]
+  POST -->|"200 with run ID"| RECEIPT["Save dispatch receipt for this job"]
+  POST -->|"Retries exhausted"| DLQ["jobs-dlq"]
+  DLQ --> WRITE["Save outstanding interval for this job"]
+  WRITE -->|"Storage confirmed"| ACK["ACK queue message"]
+  WRITE -->|"Storage unavailable or capture paused"| DLQ
+  RECEIPT --> STATE["SQLite Durable Object"]
+  WRITE --> STATE
+  CRON["Every-minute cron"] --> VERIFY["Verify one due run ID, workflow, and ref"]
+  STATE --> VERIFY
+  VERIFY -->|"Completed successfully"| RESOLVE["Clear failures covered by that dispatch slot"]
+  STATE --> HEALTH["Health checks outstanding jobs and queue backlog"]
+  DLQ --> HEALTH
+```
 
-Sources: `README.md` (Known gap, owner item)
+สถานะเก็บหนึ่งรายการต่อ job และรักษาสัญญาณเตือนระหว่างพัก capture การย้ายคิว การย้อนรุ่น และการวัดโควตาจริงอยู่ในเกณฑ์ทดสอบ hosted staging [โค้ดสถานะ](../../src/dlq-object.ts) · [แผน rollout](../../README.md#dlq-recovery-and-rollout)
 
 ## Gap
 
 | ID | As-Is → To-Be | Status | Owner | Evidence |
 |---|---|---|---|---|
 | G1 | `GITHUB_DISPATCH_TOKEN` เป็น fine-grained token แบบ all-repo → token จำกัด Actions: write เฉพาะ repo ของงาน | todo | owner | `README.md` "Owner item" |
-| G2 | ตาราง State ใน README ไม่ครบ 31 งานของ registry → README ตรงกับ `src/jobs.ts` | todo | claude | `src/jobs.ts`; `README.md` §State |
-| G3 | manual Run workflow ล้าง job ที่ park ได้แม้ dispatch ของ Worker ยังเสีย → ตรวจแยกได้ | decide | owner | `README.md` "Known gap" (ข้อแรก) |
-| G4 | outage กว้างอาจใช้ quota Queues 10,000 ops/วัน (Workers Free) หมด → ลดความเสี่ยงหรือยอมรับ | decide | owner | `README.md` "Known gap" (ข้อสอง) |
-| G5 | ไม่มี To-Be ของกระบวนการ → owner กำหนด (เช่น งาน `http`, ช่องทางแจ้งเตือนเมื่อ DLQ นอกจาก uptime Worker) | decide | owner | ไม่มีใน `README.md` / spec |
+| G2 | ตาราง State ใน README ยังขาดบางงานใน registry → README ตรงกับ `src/jobs.ts` | todo | claude | `src/jobs.ts`; `README.md` §State |
+| G3 | ผูกการกู้คืนกับ run ID ที่ Worker ส่งจริง | review | owner | `src/dlq-object.ts` และ `tests/worker-runtime.test.ts` |
+| G4 | จำกัดการตรวจซ้ำตามจำนวนงานและวัดการใช้โควตาช่วง outage | review | owner | `tests/dlq-state.test.ts` และเกณฑ์ hosted staging ใน README |
+| G5 | กำหนดขั้นตอน operator recovery สำหรับงาน `http` หากเพิ่มใน registry | decide | owner | `README.md` §DLQ recovery and rollout |
 
 ## Open questions
 

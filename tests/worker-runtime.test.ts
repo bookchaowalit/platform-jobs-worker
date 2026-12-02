@@ -3,18 +3,20 @@ import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { convertV4MiniflareOptions, Log, LogLevel, Miniflare, Response, type Request } from 'miniflare';
 import { unstable_readConfig, type Unstable_Config } from 'wrangler';
+import { findJob } from '../src/jobs.js';
+import { jobEnvelope, type JobEnvelope } from '../src/worker.js';
 
 const run = promisify(execFile);
 const fixtureCredential = 'test-only-jobs-worker';
 const workflowPath = '/repos/bookchaowalit/data-lake-pipelines/actions/workflows/jobs-marts.yml';
 const workerOrigin = 'http://jobs-worker.test';
 
-test('workerd retries a failed dispatch, parks it, and clears the DLQ after recovery', { timeout: 105_000 }, async (t) => {
+async function fixture(t: TestContext, withLegacyRetry: boolean) {
   const bundleDir = await mkdtemp(join(tmpdir(), 'jobs-worker-runtime-'));
   t.after(() => rm(bundleDir, { recursive: true, force: true }));
   await run(process.execPath, [
@@ -33,8 +35,8 @@ test('workerd retries a failed dispatch, parks it, and clears the DLQ after reco
     {
       maxBatchSize: consumer.max_batch_size,
       // Keep one real, minute-long retry and leave time to observe the DLQ before its consumer runs.
-      maxBatchTimeout: consumer.dead_letter_queue ? 0 : 8,
-      maxRetries: consumer.dead_letter_queue ? 1 : consumer.max_retries,
+      maxBatchTimeout: withLegacyRetry && !consumer.dead_letter_queue ? 8 : 0,
+      maxRetries: consumer.dead_letter_queue ? Number(withLegacyRetry) : consumer.max_retries,
       deadLetterQueue: consumer.dead_letter_queue,
     },
   ]));
@@ -45,6 +47,11 @@ test('workerd retries a failed dispatch, parks it, and clears the DLQ after reco
     compatibilityDate: config.compatibility_date,
     compatibilityFlags: config.compatibility_flags,
   };
+  return { bundleDir, config, producers, consumers, worker };
+}
+
+test('workerd retries a failed dispatch, parks it, and clears the DLQ after recovery', { timeout: 105_000 }, async (t) => {
+  const { producers, consumers, worker } = await fixture(t, true);
   const dispatches: { at: number; body: unknown; authorization: string | null }[] = [];
   const historyReads: URL[] = [];
   const unexpectedRequests: string[] = [];
@@ -140,6 +147,123 @@ test('workerd retries a failed dispatch, parks it, and clears the DLQ after reco
     const recovered = await mf.dispatchFetch(workerOrigin + '/healthz');
     assert.equal(recovered.status, 200);
     assert.deepEqual(await recovered.json(), { ok: true, dlq_backlog: 0 });
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test('workerd persists coalesced DLQ state and cron verifies exact dispatch receipts', { timeout: 30_000 }, async (t) => {
+  const { bundleDir, config, consumers, producers, worker } = await fixture(t, false);
+  const persisted = join(bundleDir, 'persist');
+  assert.ok(config.durable_objects.bindings.some((binding) => binding.name === 'DLQ_STATE'
+    && binding.class_name === 'JobsDlqState'));
+  assert.ok(config.migrations.some((migration) => migration.new_sqlite_classes?.includes('JobsDlqState')));
+  const runs = new Map<number, string>();
+  const runLookups: number[] = [];
+  const dispatchVersions: (string | null)[] = [];
+  const primaryAcks: number[] = [];
+  const deadLetterAcks: number[] = [];
+  const log = new class extends Log {
+    override logWithLevel(level: LogLevel, message: string): void {
+      const row = /^QUEUE (jobs|jobs-dlq) (\d+)\/(\d+)/.exec(stripVTControlCharacters(message));
+      if (row) (row[1] === 'jobs' ? primaryAcks : deadLetterAcks).push(Number(row[2]));
+      super.logWithLevel(level, message);
+    }
+  }(LogLevel.WARN);
+
+  function start(captureEnabled = config.vars.DLQ_CAPTURE_ENABLED): Miniflare {
+    return new Miniflare({
+      ...convertV4MiniflareOptions({
+        ...worker,
+        name: 'queue-runtime',
+        log,
+        bindings: {
+          JOBS_TOKEN: fixtureCredential, GITHUB_DISPATCH_TOKEN: fixtureCredential,
+          DLQ_STATE_REQUIRED: config.vars.DLQ_STATE_REQUIRED,
+          DLQ_CAPTURE_ENABLED: captureEnabled,
+        },
+        queueProducers: producers,
+        queueConsumers: consumers,
+        durableObjects: { DLQ_STATE: { className: 'JobsDlqState', useSQLite: true } },
+        outboundService: async (request: Request) => {
+          const url = new URL(request.url);
+          assert.equal(url.origin, 'https://api.github.com');
+          const dispatch = /^\/repos\/bookchaowalit\/data-lake-pipelines\/actions\/workflows\/(jobs-marts|news-marts)\.yml\/dispatches$/.exec(url.pathname);
+          if (request.method === 'POST' && dispatch) {
+            dispatchVersions.push(request.headers.get('x-github-api-version'));
+            const id = runs.size + 101;
+            runs.set(id, dispatch[1]);
+            return Response.json({ workflow_run_id: id });
+          }
+          const lookup = /^\/repos\/bookchaowalit\/data-lake-pipelines\/actions\/runs\/(\d+)$/.exec(url.pathname);
+          if (request.method === 'GET' && lookup) {
+            const id = Number(lookup[1]);
+            runLookups.push(id);
+            const job = runs.get(id);
+            assert.ok(job);
+            return Response.json({
+              id, path: `.github/workflows/${job}.yml@main`, head_branch: 'main',
+              event: 'workflow_dispatch', status: 'completed', conclusion: 'success',
+            });
+          }
+          throw new Error('unexpected fixture request');
+        },
+      }),
+      resourcePersistencePath: persisted,
+      unsafeTriggerHandlers: true,
+    });
+  }
+
+  async function until(condition: () => boolean): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (!condition() && Date.now() < deadline) await pause(40);
+    assert.ok(condition(), 'queue recorded the expected ACK count');
+  }
+
+  let mf = start();
+  try {
+    const parked = await mf.getQueueProducer<JobEnvelope>('JOBS_DLQ');
+    const slot = Date.parse('2026-11-25T08:47:00Z');
+    const beforeRestart = ['jobs-marts', 'jobs-marts', 'news-marts', 'jobs-marts'].map((name, index) => {
+      const occurredAt = new Date(slot + (index % 2) * 60_000);
+      return { body: jobEnvelope(findJob(name)!, `${name}:fixture-${index}`, occurredAt, 'jobs-cron'), contentType: 'json' as const };
+    });
+    await parked.sendBatch(beforeRestart);
+    await until(() => deadLetterAcks.reduce((sum, count) => sum + count, 0) === 4);
+
+    async function expectHealth(unresolved: number): Promise<void> {
+      const response = await mf.dispatchFetch(workerOrigin + '/healthz');
+      assert.equal(response.status, unresolved ? 503 : 200);
+      assert.deepEqual(await response.json(), { ok: unresolved === 0, dlq_backlog: 0, unresolved_jobs: unresolved });
+    }
+
+    await expectHealth(2);
+    await mf.dispose();
+    mf = start('false');
+    await expectHealth(2);
+
+    for (const [index, name] of ['jobs-marts', 'news-marts'].entries()) {
+      const accepted = await mf.dispatchFetch(workerOrigin + '/enqueue', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${fixtureCredential}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ job: name }),
+      });
+      assert.equal(accepted.status, 202);
+      await until(() => primaryAcks.reduce((sum, count) => sum + count, 0) === index + 1);
+      const timer = await mf.dispatchFetch(workerOrigin + '/cdn-cgi/local/scheduled?time=1795478760000');
+      const outcome = await timer.text();
+      assert.equal(timer.status, 200, outcome);
+      assert.deepEqual(runLookups, Array.from({ length: index + 1 }, (_, i) => 101 + i));
+      await expectHealth(1 - index);
+    }
+    assert.deepEqual(dispatchVersions, ['2026-03-10', '2026-03-10']);
+
+    await mf.dispose();
+    mf = start();
+    const late = await mf.getQueueProducer<JobEnvelope>('JOBS_DLQ');
+    await late.sendBatch(beforeRestart);
+    await until(() => deadLetterAcks.reduce((sum, count) => sum + count, 0) === 8);
+    await expectHealth(0);
   } finally {
     await mf.dispose();
   }

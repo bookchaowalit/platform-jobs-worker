@@ -12,6 +12,18 @@ workers_dev = true
 [triggers]
 crons = ["* * * * *"]
 
+[vars]
+DLQ_STATE_REQUIRED = "true"
+DLQ_CAPTURE_ENABLED = "true"
+
+[[durable_objects.bindings]]
+name = "DLQ_STATE"
+class_name = "JobsDlqState"
+
+[[migrations]]
+tag = "jobs-dlq-state-v1"
+new_sqlite_classes = ["JobsDlqState"]
+
 # ADR-0008 queue plane. Created once with:
 #   wrangler queues create jobs && wrangler queues create jobs-dlq
 [[queues.producers]]
@@ -40,13 +52,9 @@ dead_letter_queue = "jobs-dlq"
 #   GATEWAY_TOKEN          optional, bearer for http jobs routed through the API gateway
 #   SENTRY_DSN             optional, error reporting (unset = off)
 
-# Parked jobs: never run again here. Each is checked after half its age (15 min to 6 h) and acked
-# once a later queue-dispatched run of the same workflow succeeded. An unresolved slot stays parked
-# and /healthz answers 503 while the backlog is nonempty.
-# A copy whose next recheck would land past 18 h of age is re-sent to jobs-dlq (retention 24 h on Free), so
-# a job only leaves when it is resolved. max_retries is only a backstop.
-# Before `wrangler rollback` to a version without this consumer, remove it first
-# (`wrangler queues consumer remove jobs-dlq solo-empire-jobs`) or the old code would run parked jobs.
+# Parked deliveries are acknowledged after committing the outstanding state per job.
+# Unavailable storage leaves the message in the retry/re-park path.
+# A rollback must preserve outstanding Durable Object state and its health signal.
 [[queues.consumers]]
 queue = "jobs-dlq"
 max_batch_size = 10

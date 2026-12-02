@@ -4,6 +4,8 @@ import {
   handleQueue, handleRequest, handleScheduled, type Env, type JobEnvelope, type MessageBatchLike,
 } from './worker.js';
 
+export { JobsDlqState } from './dlq-object.js';
+
 interface ScheduledControllerLike {
   readonly scheduledTime: number;
 }
