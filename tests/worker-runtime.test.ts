@@ -204,7 +204,7 @@ test('workerd persists coalesced DLQ state and cron verifies exact dispatch rece
             assert.ok(job);
             return Response.json({
               id, path: `.github/workflows/${job}.yml@main`, head_branch: 'main',
-              event: 'workflow_dispatch', status: 'completed', conclusion: 'success',
+              event: 'workflow_dispatch', status: 'completed', conclusion: id < 103 ? 'failure' : 'success',
             });
           }
           throw new Error('unexpected fixture request');
@@ -253,7 +253,7 @@ test('workerd persists coalesced DLQ state and cron verifies exact dispatch rece
     );
     await expectHealth(2);
 
-    for (const [index, name] of ['jobs-marts', 'news-marts'].entries()) {
+    for (const [index, name] of ['jobs-marts', 'jobs-marts', 'jobs-marts', 'news-marts'].entries()) {
       const accepted = await mf.dispatchFetch(workerOrigin + '/enqueue', {
         method: 'POST',
         headers: { authorization: `Bearer ${fixtureCredential}`, 'content-type': 'application/json' },
@@ -261,13 +261,16 @@ test('workerd persists coalesced DLQ state and cron verifies exact dispatch rece
       });
       assert.equal(accepted.status, 202);
       await until(() => primaryAcks.reduce((sum, count) => sum + count, 0) === index + 1);
+    }
+    for (const [index, unresolved] of [2, 1, 0].entries()) {
       const timer = await mf.dispatchFetch(workerOrigin + '/cdn-cgi/local/scheduled?time=1795478760000');
       const outcome = await timer.text();
       assert.equal(timer.status, 200, outcome);
-      assert.deepEqual(runLookups, Array.from({ length: index + 1 }, (_, i) => 101 + i));
-      await expectHealth(1 - index);
+      assert.deepEqual(runLookups, [101, 103, 104].slice(0, index + 1));
+      await expectHealth(unresolved);
     }
-    assert.deepEqual(dispatchVersions, ['2026-03-10', '2026-03-10']);
+    assert.equal(dispatchVersions.length, 4);
+    assert.ok(dispatchVersions.every((version) => version === '2026-03-10'));
 
     await mf.dispose();
     mf = start('true');

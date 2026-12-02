@@ -112,7 +112,7 @@ and cron verification of the GitHub run ID.
 
 ## DLQ recovery and rollout
 
-The state has one record per registered job and tracks up to two runs while an incident is open.
+The state has one record per registered job and tracks an in-progress run and the latest alternative.
 Queue messages and state updates include the configured target identity. A recovery check uses the
 saved GitHub run ID and verifies the workflow, ref, event, and conclusion. A successful run can cover failure slots up
 through its own dispatch slot. Late deliveries that it covers preserve the resolved state. A

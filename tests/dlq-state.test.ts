@@ -32,7 +32,7 @@ test('keeps a running receipt available while newer slots dispatch', () => {
   state = observeDispatch(state, { slot: 300, runId: 2 }, 1100);
   state = observeDispatch(state, { slot: 400, runId: 3 }, 1200);
   assert.equal(dueReceipt(state, 1300)?.runId, running.runId);
-  assert.equal(state.receipts.length, 2);
+  assert.deepEqual(state.receipts.map(({ runId }) => runId), [1, 3]);
   assert.equal(observeSuccess(state, running).incident, null);
 });
 

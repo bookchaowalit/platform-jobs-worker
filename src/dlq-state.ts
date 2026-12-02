@@ -40,8 +40,12 @@ export function observeDispatch(state: DlqState, receipt: DispatchReceipt, now: 
     if (state.receipts.some((tracked) => tracked.slot > receipt.slot)) return state;
     return { ...state, receipts: [candidate] };
   }
-  if (receipt.slot < state.incident.lastSlot || state.receipts.length === 2) return state;
-  return { ...state, receipts: [...state.receipts, candidate] };
+  if (receipt.slot < state.incident.lastSlot) return state;
+  const [watching, latest] = state.receipts;
+  if (!watching) return { ...state, receipts: [candidate] };
+  if (latest && latest.slot > receipt.slot) return state;
+  // Keep watching the first run across later dispatches and retain the newest alternative.
+  return { ...state, receipts: [watching, candidate] };
 }
 
 export function dueReceipt(state: DlqState, now: number): DueReceipt | null {
