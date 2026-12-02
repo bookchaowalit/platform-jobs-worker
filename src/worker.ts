@@ -4,14 +4,14 @@
 // for recovery. When capture is unavailable, the consumer retries and refreshes the parked message
 // before queue retention can remove it.
 
-import { findJob, jobsDueAt, type JobDef } from './jobs.js';
+import { findJob, jobsDueAt, jobTargetIdentity, type JobDef } from './jobs.js';
 import { GitHubAppError, appConfigured, dropInstallationToken, githubHeaders, githubToken } from './github-app.js';
 import type { DispatchReceipt } from './dlq-state.js';
 
 export interface DlqRecovery {
   outstandingCount(): Promise<number>;
-  rememberFailure(jobName: string, slot: number): Promise<void>;
-  rememberDispatch(jobName: string, receipt: DispatchReceipt): Promise<void>;
+  rememberFailure(jobName: string, slot: number, target: string): Promise<void>;
+  rememberDispatch(jobName: string, receipt: DispatchReceipt, target: string): Promise<void>;
   recheckDue(): Promise<void>;
 }
 
@@ -102,7 +102,12 @@ export function jobEnvelope(job: JobDef, id: string, occurredAt: Date, producer:
   };
 }
 
-export type JobEnvelope = ReturnType<typeof jobEnvelope>;
+export type JobEnvelope = ReturnType<typeof jobEnvelope> & { job_target?: string };
+
+function enqueueJob(env: Env, job: JobDef, id: string, slot: Date, producer: string): Promise<unknown> {
+  const message: JobEnvelope = { ...jobEnvelope(job, id, slot, producer), job_target: jobTargetIdentity(job.target) };
+  return env.JOBS_QUEUE.send(message, { contentType: 'json' });
+}
 
 async function handleEnqueue(request: Request, env: Env): Promise<Response> {
   if (!env.JOBS_TOKEN) return reject(503, 'not_configured');
@@ -121,7 +126,7 @@ async function handleEnqueue(request: Request, env: Env): Promise<Response> {
   const job = typeof name === 'string' ? findJob(name) : undefined;
   if (!job) return reject(404, 'unknown_job');
   const id = `${job.name}:manual:${crypto.randomUUID()}`;
-  await env.JOBS_QUEUE.send(jobEnvelope(job, id, new Date(), 'enqueue-api'), { contentType: 'json' });
+  await enqueueJob(env, job, id, new Date(), 'enqueue-api');
   return json({ queued: true, id }, 202);
 }
 
@@ -162,7 +167,7 @@ export async function handleScheduled(scheduledTime: number, env: Env): Promise<
   const slot = new Date(Math.floor(scheduledTime / 60_000) * 60_000);
   const jobs = jobsDueAt(slot);
   for (const job of jobs) {
-    await env.JOBS_QUEUE.send(jobEnvelope(job, `${job.name}:${slot.toISOString()}`, slot, 'jobs-cron'), { contentType: 'json' });
+    await enqueueJob(env, job, `${job.name}:${slot.toISOString()}`, slot, 'jobs-cron');
   }
   await recoveryState(env)?.recheckDue();
   return jobs.length;
@@ -177,6 +182,8 @@ function rejectedToken(res: Response, env: Env, repo: string, token: string): vo
 // Returns true when the target accepted the job.
 export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promise<boolean> {
   const target = job.target;
+  const identity = jobTargetIdentity(target);
+  if (message.job_target !== undefined && message.job_target !== identity) return false;
   if (target.kind === 'github_workflow') {
     const token = await githubToken(env, target.repo);
     if (!token) return false;
@@ -197,7 +204,7 @@ export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promi
       const runId = body?.workflow_run_id;
       const slot = Date.parse(message.occurred_at);
       if (validCount(runId) && runId > 0 && Number.isSafeInteger(slot)) {
-        await state.rememberDispatch(job.name, { slot, runId });
+        await state.rememberDispatch(job.name, { slot, runId }, identity);
       } else {
         console.warn('jobs: accepted dispatch has no usable recovery receipt', job.name);
       }
@@ -209,36 +216,38 @@ export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promi
   }
   const token = env[target.tokenSecret];
   if (!token) return false;
+  const { job_target, ...envelope } = message;
   const res = await fetch(target.url, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'idempotency-key': message.id },
-    body: JSON.stringify(message),
+    body: JSON.stringify(envelope),
     signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
   });
   return res.ok;
 }
 
-export async function runReceiptSucceeded(job: JobDef, runId: number, env: Env): Promise<boolean> {
+export async function readReceiptStatus(job: JobDef, runId: number, env: Env): Promise<'waiting' | 'succeeded' | 'failed'> {
   const target = job.target;
-  if (target.kind !== 'github_workflow') return false;
+  if (target.kind !== 'github_workflow') return 'failed';
   const token = await githubToken(env, target.repo);
-  if (!token) return false;
+  if (!token) return 'waiting';
   const response = await fetch(`https://api.github.com/repos/${target.repo}/actions/runs/${runId}`, {
     headers: githubHeaders(token),
     signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
   });
   rejectedToken(response, env, target.repo, token);
-  if (!response.ok) return false;
+  if (!response.ok) return 'waiting';
   const run = (await response.json()) as {
     id?: unknown; path?: unknown; head_branch?: unknown; event?: unknown; status?: unknown; conclusion?: unknown;
   } | null;
-  return run?.id === runId
+  const matches = run?.id === runId
     && typeof run.path === 'string'
     && run.path.split('@', 1)[0] === `.github/workflows/${target.workflow}`
     && run.head_branch === target.ref
-    && run.event === 'workflow_dispatch'
-    && run.status === 'completed'
-    && run.conclusion === 'success';
+    && run.event === 'workflow_dispatch';
+  if (!matches) return 'failed';
+  if (run.status !== 'completed') return 'waiting';
+  return run.conclusion === 'success' ? 'succeeded' : 'failed';
 }
 
 // True when a run of the job's workflow on its ref, created at or after the parked slot, succeeded.
@@ -246,6 +255,7 @@ export async function runReceiptSucceeded(job: JobDef, runId: number, env: Env):
 export async function laterRunSucceeded(job: JobDef, message: JobEnvelope, env: Env): Promise<boolean> {
   const target = job.target;
   if (target.kind !== 'github_workflow') return false;
+  if (message.job_target !== undefined && message.job_target !== jobTargetIdentity(target)) return false;
   const slot = new Date(message.occurred_at);
   if (Number.isNaN(slot.getTime())) return false;
   const token = await githubToken(env, target.repo);
@@ -295,10 +305,10 @@ async function handleDeadLetters(batch: MessageBatchLike<JobEnvelope>, env: Env)
     try {
       const state = recoveryState(env);
       if (state) {
-        if (env.DLQ_CAPTURE_ENABLED !== 'false') {
+        if (env.DLQ_CAPTURE_ENABLED === 'true') {
           const slot = Date.parse(message.body.occurred_at);
           if (!Number.isSafeInteger(slot)) throw new Error('missing DLQ slot time');
-          await state.rememberFailure(job.name, slot);
+          await state.rememberFailure(job.name, slot, message.body.job_target ?? jobTargetIdentity(job.target));
           canAck = true;
         }
       } else if (await laterRunSucceeded(job, message.body, env)) {

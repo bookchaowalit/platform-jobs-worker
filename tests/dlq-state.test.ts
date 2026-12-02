@@ -21,8 +21,19 @@ test('requires a receipt for a slot that covers the latest outstanding failure',
   const current = { slot: 300, runId: 2 };
   state = observeDispatch(state, current, 1000);
   state = observeDispatch(state, { slot: 200, runId: 3 }, 1100);
-  assert.deepEqual(dueReceipt(state, 1100), current);
-  assert.equal(dueReceipt({ ...state, checkAfter: 1200 }, 1199), null);
+  assert.equal(dueReceipt(state, 1100)?.runId, current.runId);
+  assert.equal(dueReceipt({ ...state, receipts: [{ ...current, checkAfter: 1200 }] }, 1199), null);
+});
+
+test('keeps a running receipt available while newer slots dispatch', () => {
+  let state = observeFailure(currentTargetState(target), 100);
+  const running = { slot: 200, runId: 1 };
+  state = observeDispatch(state, running, 1000);
+  state = observeDispatch(state, { slot: 300, runId: 2 }, 1100);
+  state = observeDispatch(state, { slot: 400, runId: 3 }, 1200);
+  assert.equal(dueReceipt(state, 1300)?.runId, running.runId);
+  assert.equal(state.receipts.length, 2);
+  assert.equal(observeSuccess(state, running).incident, null);
 });
 
 test('a successful receipt covers late failures without clearing a newer outstanding slot', () => {

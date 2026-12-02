@@ -8,8 +8,8 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { convertV4MiniflareOptions, Log, LogLevel, Miniflare, Response, type Request } from 'miniflare';
 import { unstable_readConfig, type Unstable_Config } from 'wrangler';
-import { findJob } from '../src/jobs.js';
-import { jobEnvelope, type JobEnvelope } from '../src/worker.js';
+import { findJob, jobTargetIdentity } from '../src/jobs.js';
+import { jobEnvelope, type DlqRecovery, type JobEnvelope } from '../src/worker.js';
 
 const run = promisify(execFile);
 const fixtureCredential = 'test-only-jobs-worker';
@@ -155,6 +155,7 @@ test('workerd retries a failed dispatch, parks it, and clears the DLQ after reco
 test('workerd persists coalesced DLQ state and cron verifies exact dispatch receipts', { timeout: 30_000 }, async (t) => {
   const { bundleDir, config, consumers, producers, worker } = await fixture(t, false);
   const persisted = join(bundleDir, 'persist');
+  assert.equal(config.vars.DLQ_CAPTURE_ENABLED, 'false');
   assert.ok(config.durable_objects.bindings.some((binding) => binding.name === 'DLQ_STATE'
     && binding.class_name === 'JobsDlqState'));
   assert.ok(config.migrations.some((migration) => migration.new_sqlite_classes?.includes('JobsDlqState')));
@@ -220,7 +221,7 @@ test('workerd persists coalesced DLQ state and cron verifies exact dispatch rece
     assert.ok(condition(), 'queue recorded the expected ACK count');
   }
 
-  let mf = start();
+  let mf = start('true');
   try {
     const parked = await mf.getQueueProducer<JobEnvelope>('JOBS_DLQ');
     const slot = Date.parse('2026-11-25T08:47:00Z');
@@ -239,7 +240,17 @@ test('workerd persists coalesced DLQ state and cron verifies exact dispatch rece
 
     await expectHealth(2);
     await mf.dispose();
-    mf = start('false');
+    mf = start();
+    await expectHealth(2);
+    const namespace = await mf.getDurableObjectNamespace('DLQ_STATE');
+    const ledger = namespace.get(namespace.idFromName('jobs')) as unknown as DlqRecovery;
+    const target = findJob('jobs-marts')!.target;
+    assert.equal(target.kind, 'github_workflow');
+    const previousTarget = jobTargetIdentity({ ...target, inputs: { source: 'previous-target-fixture' } });
+    await assert.rejects(
+      ledger.rememberDispatch('jobs-marts', { slot: Date.now(), runId: 99 }, previousTarget),
+      /job target differs/,
+    );
     await expectHealth(2);
 
     for (const [index, name] of ['jobs-marts', 'news-marts'].entries()) {
@@ -259,7 +270,7 @@ test('workerd persists coalesced DLQ state and cron verifies exact dispatch rece
     assert.deepEqual(dispatchVersions, ['2026-03-10', '2026-03-10']);
 
     await mf.dispose();
-    mf = start();
+    mf = start('true');
     const late = await mf.getQueueProducer<JobEnvelope>('JOBS_DLQ');
     await late.sendBatch(beforeRestart);
     await until(() => deadLetterAcks.reduce((sum, count) => sum + count, 0) === 8);

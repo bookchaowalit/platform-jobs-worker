@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { findJob } from '../src/jobs.js';
+import { findJob, jobTargetIdentity } from '../src/jobs.js';
 import {
   handleQueue, handleRequest, handleScheduled, jobEnvelope,
   type DlqRecovery, type Env, type JobEnvelope, type MessageLike,
@@ -21,6 +21,7 @@ function env(state: Partial<DlqRecovery> = {}): Env {
     JOBS_QUEUE: { async send() {} },
     JOBS_DLQ: { async send() {}, async metrics() { return { backlogCount: 0 }; } },
     DLQ_STATE_REQUIRED: 'true',
+    DLQ_CAPTURE_ENABLED: 'true',
     DLQ_STATE: {
       getByName: () => ({
         async outstandingCount() { return 0; },
@@ -51,9 +52,10 @@ test('a DLQ delivery is acknowledged only after the outstanding state is committ
   let complete!: () => void;
   const saving = new Promise<void>((resolve) => { complete = resolve; });
   const settings = env({
-    async rememberFailure(name, failedAt) {
+    async rememberFailure(name, failedAt, target) {
       assert.equal(name, job.name);
       assert.equal(failedAt, slot.getTime());
+      assert.equal(target, jobTargetIdentity(job.target));
       actions.push('saving');
       await saving;
       actions.push('saved');
@@ -104,14 +106,14 @@ test('pausing capture retains the durable health signal and keeps new failed del
 
 test('dispatch records the exact run receipt and tolerates the legacy accepted response', async () => {
   const recorded: unknown[] = [];
-  const settings = env({ async rememberDispatch(name, receipt) { recorded.push([name, receipt]); } });
+  const settings = env({ async rememberDispatch(name, receipt, target) { recorded.push([name, receipt, target]); } });
   globalThis.fetch = (async (_url, init) => {
     assert.equal(new Headers(init?.headers).get('x-github-api-version'), '2026-03-10');
     return Response.json({ workflow_run_id: 1234, run_url: 'https://example.test/ignored' });
   }) as typeof fetch;
   const delivered = message();
   await handleQueue({ queue: 'jobs', messages: [delivered.value] }, settings);
-  assert.deepEqual(recorded, [[job.name, { slot: slot.getTime(), runId: 1234 }]]);
+  assert.deepEqual(recorded, [[job.name, { slot: slot.getTime(), runId: 1234 }, jobTargetIdentity(job.target)]]);
   assert.deepEqual(delivered.actions, ['ack']);
 
   globalThis.fetch = (async () => new Response(null, { status: 204 })) as typeof fetch;
@@ -140,13 +142,13 @@ test('checks the exact run ID, workflow, ref, event, status, and conclusion', as
     { event: 'schedule' }, { status: 'in_progress' }, { conclusion: 'failure' },
   ]) {
     globalThis.fetch = (async () => Response.json({ ...valid, ...mismatch })) as typeof fetch;
-    assert.equal(await worker.runReceiptSucceeded(job, 1234, env()), false);
+    assert.notEqual(await worker.readReceiptStatus(job, 1234, env()), 'succeeded');
   }
   globalThis.fetch = (async (url) => {
     assert.equal(url, 'https://api.github.com/repos/bookchaowalit/data-lake-pipelines/actions/runs/1234');
     return Response.json(valid);
   }) as typeof fetch;
-  assert.equal(await worker.runReceiptSucceeded(job, 1234, env()), true);
+  assert.equal(await worker.readReceiptStatus(job, 1234, env()), 'succeeded');
 });
 
 test('uses the existing cron tick to check one due recovery', async () => {
@@ -154,4 +156,33 @@ test('uses the existing cron tick to check one due recovery', async () => {
   const queued = await handleScheduled(slot.getTime(), env({ async recheckDue() { checks++; } }));
   assert.equal(queued, 1);
   assert.equal(checks, 1);
+});
+
+test('a delayed delivery for a previous target stays out of the new workflow', async () => {
+  const { actions, value } = message();
+  value.body.job_target = 'prior-workflow-identity';
+  globalThis.fetch = (async () => new Response(null, { status: 204 })) as typeof fetch;
+  await handleQueue({ queue: 'jobs', messages: [value] }, env());
+  assert.deepEqual(actions, ['retry']);
+  let target: string | undefined;
+  await handleQueue({ queue: 'jobs-dlq', messages: [value] }, env({
+    async rememberFailure(_name, _slot, identity) { target = identity; throw new Error('mismatch'); },
+  }));
+  assert.equal(target, 'prior-workflow-identity');
+  assert.deepEqual(actions, ['retry', 'retry']);
+});
+
+test('the queue target stamp preserves the HTTP target envelope', async () => {
+  const http = {
+    name: 'http-fixture',
+    target: { kind: 'http', url: 'https://jobs.example.test/task', tokenSecret: 'GATEWAY_TOKEN' },
+  } as const;
+  const envelope = jobEnvelope(http, 'http-fixture:id', slot, 'jobs-cron');
+  globalThis.fetch = (async (url, init) => {
+    assert.equal(url, http.target.url);
+    assert.deepEqual(JSON.parse(String(init?.body)), envelope);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  const stamped = { ...envelope, job_target: jobTargetIdentity(http.target) };
+  assert.equal(await worker.runJob(http, stamped, { ...env(), GATEWAY_TOKEN: fixture }), true);
 });

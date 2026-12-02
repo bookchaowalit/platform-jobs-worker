@@ -14,6 +14,12 @@ export interface JobDef {
   target: JobTarget;
 }
 
+export function jobTargetIdentity(target: JobTarget): string {
+  return JSON.stringify(target.kind === 'github_workflow'
+    ? [target.kind, target.repo, target.workflow, target.ref, Object.entries(target.inputs ?? {}).sort()]
+    : [target.kind, target.url, target.tokenSecret]);
+}
+
 const gh = (repo: string, workflow: string, inputs?: Record<string, string>): JobTarget => ({
   kind: 'github_workflow',
   repo: `bookchaowalit/${repo}`,

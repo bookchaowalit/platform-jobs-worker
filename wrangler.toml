@@ -14,7 +14,7 @@ crons = ["* * * * *"]
 
 [vars]
 DLQ_STATE_REQUIRED = "true"
-DLQ_CAPTURE_ENABLED = "true"
+DLQ_CAPTURE_ENABLED = "false"
 
 [[durable_objects.bindings]]
 name = "DLQ_STATE"

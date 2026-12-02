@@ -112,8 +112,9 @@ and cron verification of the GitHub run ID.
 
 ## DLQ recovery and rollout
 
-The state has one record per registered job. A recovery check uses the saved GitHub run ID and
-verifies the workflow, ref, event, and conclusion. A successful run can cover failure slots up
+The state has one record per registered job and tracks up to two runs while an incident is open.
+Queue messages and state updates include the configured target identity. A recovery check uses the
+saved GitHub run ID and verifies the workflow, ref, event, and conclusion. A successful run can cover failure slots up
 through its own dispatch slot. Late deliveries that it covers preserve the resolved state. A
 target change with an open incident preserves the original incident for operator review.
 This records delivery incidents. Downstream owners handle backfill for missed scheduled work.
@@ -125,8 +126,9 @@ next retry would pass 18 hours of its age.
 
 Before rollout, exercise the jobs-dlq-state-v1 SQLite migration on a hosted staging worker
 with separate queues and a staging GitHub workflow. Keep `DLQ_STATE_REQUIRED` set to `true`.
-Use `DLQ_CAPTURE_ENABLED=false` to pause durable capture while keeping both health sources
-and receipt checks active. Verify the alert with queued and persisted work, then enable capture
+The configuration starts with `DLQ_CAPTURE_ENABLED=false` and keeps both health sources and
+receipt checks active. Verify the alert with queued and persisted work across the deployed versions,
+then enable capture with `DLQ_CAPTURE_ENABLED=true`
 and verify the original DLQ delivery is acknowledged and its job stays visible until recovery.
 Pause capture again while an incident is open and verify that its health signal stays visible.
 Any rollback release must keep reading the same Durable Object until its incidents are resolved.

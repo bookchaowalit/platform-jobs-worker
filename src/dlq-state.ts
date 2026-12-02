@@ -3,50 +3,62 @@ export interface DispatchReceipt {
   runId: number;
 }
 
+export interface DueReceipt extends DispatchReceipt {
+  checkAfter: number;
+}
+
 export interface DlqState {
   target: string;
   incident: { firstSlot: number; lastSlot: number } | null;
-  receipt: DispatchReceipt | null;
+  receipts: DueReceipt[];
   recoveredThrough: number | null;
-  checkAfter: number;
 }
 
 export function currentTargetState(target: string, previous?: DlqState): DlqState {
   if (previous?.target === target) return previous;
   if (previous?.incident) throw new Error('cannot replace an unresolved target');
-  return { target, incident: null, receipt: null, recoveredThrough: null, checkAfter: 0 };
+  return { target, incident: null, receipts: [], recoveredThrough: null };
 }
 
 export function observeFailure(state: DlqState, slot: number): DlqState {
   if (state.recoveredThrough !== null && slot <= state.recoveredThrough) return state;
   const incident = state.incident;
   if (incident && incident.firstSlot <= slot && slot <= incident.lastSlot) return state;
+  const lastSlot = Math.max(incident?.lastSlot ?? slot, slot);
   return {
     ...state,
-    incident: {
-      firstSlot: Math.min(incident?.firstSlot ?? slot, slot),
-      lastSlot: Math.max(incident?.lastSlot ?? slot, slot),
-    },
+    incident: { firstSlot: Math.min(incident?.firstSlot ?? slot, slot), lastSlot },
+    receipts: state.receipts.filter((receipt) => receipt.slot >= lastSlot),
   };
 }
 
 export function observeDispatch(state: DlqState, receipt: DispatchReceipt, now: number): DlqState {
   if (state.recoveredThrough !== null && receipt.slot <= state.recoveredThrough) return state;
-  const previous = state.receipt;
-  if (previous && (previous.slot > receipt.slot || previous.runId === receipt.runId)) return state;
-  return { ...state, receipt, checkAfter: now };
+  if (state.receipts.some((tracked) => tracked.runId === receipt.runId)) return state;
+  const candidate = { ...receipt, checkAfter: now };
+  if (!state.incident) {
+    if (state.receipts.some((tracked) => tracked.slot > receipt.slot)) return state;
+    return { ...state, receipts: [candidate] };
+  }
+  if (receipt.slot < state.incident.lastSlot || state.receipts.length === 2) return state;
+  return { ...state, receipts: [...state.receipts, candidate] };
 }
 
-export function dueReceipt(state: DlqState, now: number): DispatchReceipt | null {
-  if (!state.incident || !state.receipt || state.checkAfter > now) return null;
-  return state.receipt.slot >= state.incident.lastSlot ? state.receipt : null;
+export function dueReceipt(state: DlqState, now: number): DueReceipt | null {
+  const incident = state.incident;
+  if (!incident) return null;
+  return state.receipts.filter((receipt) => receipt.slot >= incident.lastSlot && receipt.checkAfter <= now)
+    .sort((a, b) => a.checkAfter - b.checkAfter)[0] ?? null;
 }
 
 export function observeSuccess(state: DlqState, receipt: DispatchReceipt): DlqState {
   const recoveredThrough = Math.max(state.recoveredThrough ?? receipt.slot, receipt.slot);
+  const incident = state.incident && state.incident.lastSlot > recoveredThrough ? state.incident : null;
+  const receipts = state.receipts.filter((tracked) => tracked.slot > recoveredThrough);
   return {
     ...state,
     recoveredThrough,
-    incident: state.incident && state.incident.lastSlot > recoveredThrough ? state.incident : null,
+    incident,
+    receipts: incident ? receipts : receipts.sort((a, b) => b.slot - a.slot).slice(0, 1),
   };
 }
