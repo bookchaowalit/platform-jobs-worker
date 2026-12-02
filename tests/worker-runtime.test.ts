@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
-import { promisify } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import { convertV4MiniflareOptions, Log, LogLevel, Miniflare, Response, type Request } from 'miniflare';
 import { unstable_readConfig, type Unstable_Config } from 'wrangler';
 
@@ -48,8 +48,16 @@ test('workerd retries a failed dispatch, parks it, and clears the DLQ after reco
   const dispatches: { at: number; body: unknown; authorization: string | null }[] = [];
   const historyReads: URL[] = [];
   const unexpectedRequests: string[] = [];
+  const dlqBatchResults: string[] = [];
+  const log = new class extends Log {
+    override logWithLevel(level: LogLevel, message: string): void {
+      const result = /^QUEUE jobs-dlq (\d+\/\d+)/.exec(stripVTControlCharacters(message));
+      if (result) dlqBatchResults.push(result[1]);
+      super.logWithLevel(level, message);
+    }
+  }(LogLevel.WARN);
   const mf = new Miniflare(convertV4MiniflareOptions({
-    log: new Log(LogLevel.WARN),
+    log,
     workers: [
       {
         ...worker,
@@ -110,7 +118,7 @@ test('workerd retries a failed dispatch, parks it, and clears the DLQ after reco
       } else {
         assert.equal(health.status, 200);
         assert.deepEqual(payload, { ok: true, dlq_backlog: 0 });
-        if (sawParked && historyReads.length === 1) break;
+        if (sawParked && dlqBatchResults.length > 0) break;
       }
       await pause(250);
     }
@@ -122,6 +130,8 @@ test('workerd retries a failed dispatch, parks it, and clears the DLQ after reco
       assert.equal(dispatch.authorization, `Bearer ${fixtureCredential}`);
     }
     assert.equal(historyReads.length, 1, 'the DLQ queried recovery without redispatching');
+    // Miniflare reports zero pending messages during delivery and while a retry is delayed.
+    assert.deepEqual(dlqBatchResults, ['1/1'], 'the broker acknowledged the recovered message');
     assert.equal(historyReads[0].searchParams.get('event'), 'workflow_dispatch');
     assert.equal(historyReads[0].searchParams.get('status'), 'success');
     assert.equal(historyReads[0].searchParams.get('branch'), 'main');
