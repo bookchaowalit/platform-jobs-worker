@@ -14,6 +14,12 @@ export interface JobDef {
   target: JobTarget;
 }
 
+export function jobTargetIdentity(target: JobTarget): string {
+  return JSON.stringify(target.kind === 'github_workflow'
+    ? [target.kind, target.repo, target.workflow, target.ref, Object.entries(target.inputs ?? {}).sort()]
+    : [target.kind, target.url, target.tokenSecret]);
+}
+
 const gh = (repo: string, workflow: string, inputs?: Record<string, string>): JobTarget => ({
   kind: 'github_workflow',
   repo: `bookchaowalit/${repo}`,
@@ -85,16 +91,6 @@ const PARSED = new Map(JOBS.filter((job) => job.cron).map((job) => [job.name, pa
 
 export function findJob(name: string): JobDef | undefined {
   return JOBS.find((job) => job.name === name);
-}
-
-// The cron's minute values (empty without a cron), so callers can skip whole hours cheaply.
-export function jobMinutes(job: JobDef): ReadonlySet<number> {
-  return PARSED.get(job.name)?.fields[0] ?? new Set<number>();
-}
-
-export function jobDueAt(job: JobDef, at: Date): boolean {
-  const cron = PARSED.get(job.name);
-  return cron ? cronMatches(cron, at) : false;
 }
 
 export function jobsDueAt(at: Date): JobDef[] {

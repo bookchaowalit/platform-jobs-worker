@@ -9,19 +9,19 @@ that keeps failing in a dead-letter queue.
 Cloudflare cron ─┐                                      ┌─ github_workflow → workflow_dispatch
 POST /enqueue ───┴─► queue `jobs` ─► consumer (retry) ──┤
                                          │              └─ http → target via gateway (bearer)
-                                         └─ after 5 retries ─► `jobs-dlq` ─► /healthz 503 ─► uptime alert
-                                                                 └─ cleared once a later run succeeded
+                                         └─ after 5 retries ─► `jobs-dlq` ─► outstanding state per job
+                                                                                  └─ /healthz 503 ─► uptime alert
 ```
 
 ## Behavior
 
 | Route / handler | Behavior |
 |---|---|
-| `scheduled` | One every-minute trigger (Workers Free allows 5 cron triggers per account). Each minute, `src/cron.ts` matches every job's own UTC cron and enqueues the due jobs. Message id = `<job>:<slot ISO time>`. |
+| `scheduled` | The every-minute cron enqueues jobs due in UTC with ID `<job>:<slot ISO time>`. It also checks at most one due recovery receipt. |
 | `POST /enqueue` | Bearer `JOBS_TOKEN`; body `{"job":"<name>"}`. Only jobs in the registry are accepted (`404 unknown_job`), so it can never call an arbitrary URL. `202 {"queued":true,"id":...}`. |
-| `queue` (`jobs`) | Runs the job target. `github_workflow`: `POST /repos/{repo}/actions/workflows/{wf}/dispatches` with the job's `inputs`, ack on `204`. `http`: POST the envelope with a bearer and `idempotency-key`, ack on 2xx. Otherwise retry after 60 s × attempt; after 5 retries → `jobs-dlq`. |
-| `queue` (`jobs-dlq`) | Never runs a job again. On arrival, then after half the parked slot's age (15 min to 6 h), it reads the workflow's runs (`event=workflow_dispatch`, `status=success`, the job's `ref`, `created>=` the slot; a workflow's own GitHub schedule is no proof the queue dispatch works) and acks the message once one exists, so the alert clears by itself. A parked slot is also dropped once a newer scheduled slot of the same job is over 1 h old: that slot was either dispatched (the path works again) or is parked itself and carries the alert, so each failing job keeps about an hour of slots, not one per slot. It is dropped only while `jobs-dlq` holds other messages: the last parked message never goes on the schedule alone (a stopped cron or stuck `jobs` queue would turn `/healthz` green). Until then it stays parked; a copy whose next recheck would land past 18 h of age is sent to `jobs-dlq` again before queue retention (24 h on Workers Free) can drop it, so `/healthz` never turns green on an unresolved job. An `http` job has no run history and stays until purged or superseded; a job no longer in the registry is dropped. |
-| `GET /healthz` | `200 {"ok":true,"dlq_backlog":0}`; `503` while `jobs-dlq` holds messages, which the uptime Worker (`jobs-worker` target) turns into a Telegram alert. |
+| `queue` (`jobs`) | Dispatches each job target with its configured inputs. The Worker stores GitHub's run ID from a `200` response for recovery. A legacy `204` is accepted without a receipt. HTTP targets receive the envelope and its `idempotency-key` and are acknowledged on 2xx. Failed deliveries retry at 60 s × attempt and move to `jobs-dlq` after five retries. |
+| `queue` (`jobs-dlq`) | Stores the first and latest observed failure slots for each job in the SQLite-backed `DLQ_STATE` Durable Object, then acknowledges the message. A storage outage or paused capture keeps deliveries on the queue retry path. A registered HTTP job requires operator recovery. |
+| `GET /healthz` | Returns `200` when both `dlq_backlog` and `unresolved_jobs` are zero. A nonzero or unavailable count returns `503`. A `null` count identifies the unavailable source. The uptime Worker uses this status for Telegram alerts. |
 
 Message body = ADR-0008 envelope: `{id,type:"job.<name>.requested",version,occurred_at,producer,correlation_id,causation_id,data:{job}}`.
 
@@ -106,6 +106,39 @@ npm test
 npm run typecheck
 ```
 
+The tests run the Wrangler dry-run bundle on local workerd with fixture credentials and queues.
+The queue tests exercise retry, transfer from the DLQ to SQLite, recovery after a process restart,
+and cron verification of the GitHub run ID.
+
+## DLQ recovery and rollout
+
+The state has one record per registered job and tracks an in-progress run and the latest alternative.
+Queue messages and state updates include the configured target identity. A recovery check uses the
+saved GitHub run ID and verifies the workflow, ref, event, and conclusion. A successful run can cover failure slots up
+through its own dispatch slot. Late deliveries that it covers preserve the resolved state. A
+target change with an open incident preserves the original incident for operator review.
+This records delivery incidents. Downstream owners handle backfill for missed scheduled work.
+
+A dispatch that GitHub accepted without a usable receipt is acknowledged on the primary queue.
+The incident remains outstanding until a later verified dispatch covers it. When the ledger write
+fails, a DLQ delivery remains on the existing retry path. The consumer re-parks a copy before the
+next retry would pass 18 hours of its age.
+
+Before rollout, exercise the jobs-dlq-state-v1 SQLite migration on a hosted staging worker
+with separate queues and a staging GitHub workflow. Keep `DLQ_STATE_REQUIRED` set to `true`.
+The configuration starts with `DLQ_CAPTURE_ENABLED=false` and keeps both health sources and
+receipt checks active. Verify the alert with queued and persisted work across the deployed versions,
+then enable capture with `DLQ_CAPTURE_ENABLED=true`
+and verify the original DLQ delivery is acknowledged and its job stays visible until recovery.
+Pause capture again while an incident is open and verify that its health signal stays visible.
+Any rollback release must keep reading the same Durable Object until its incidents are resolved.
+
+The five-day schedule fixture peaks at 594 slots per UTC day. The scheduled workload models
+6,534 Queue operations on that day when SQLite accepts each failed delivery on its first DLQ
+read. Compare actual queue and Durable Object usage against the account allocation during
+staging. Include persistent storage failure, an outage across all scheduled jobs, and workflow
+recovery on the selected staging target.
+
 ## State (2026-11-03)
 
 Deployed with the Infisical `/cloudflare` token: queues `jobs` and `jobs-dlq`, one cron trigger
@@ -146,8 +179,6 @@ completed `success`; unknown job `404`, no bearer `401`; `/healthz` `200` with `
 `GITHUB_DISPATCH_TOKEN` is the existing all-repo fine-grained token (`REGISTRY_EXPORT_GITHUB_TOKEN`).
 Owner item (2026-11-28): replace it with the GitHub App (see [GitHub credentials](#github-credentials)); the code path is ready and falls back to this token until the App secrets are set.
 
-Rollback: to a version older than the `jobs-dlq` consumer, first `npx wrangler queues consumer remove jobs-dlq solo-empire-jobs` (keeps the queue and its messages; the old code would otherwise run parked jobs again), then `npx wrangler rollback`, then restore the `schedule:` blocks named in the table.
-
-Known gap: GitHub records a manual **Run workflow** as `workflow_dispatch` too, and the dispatch API returns no run id to match, so a successful manual run clears a parked job even if the Worker's dispatch is still broken. The alert comes back when the job's next scheduled slot fails and parks again (up to a week for a weekly job).
-
-Known gap: a wide outage that parks every scheduled job (~540 a day) can still exhaust the Workers Free Queues quota (10,000 operations a day, shared with `jobs`): the `jobs` retries alone cost about as much. The DLQ rechecks back off to 6 h to keep their share small.
+The queue-only version grouped incidents through workflow run history and retained parked
+messages for rechecks. See [DLQ recovery and rollout](#dlq-recovery-and-rollout) for preserving
+incidents during the SQLite migration and subsequent rollback.

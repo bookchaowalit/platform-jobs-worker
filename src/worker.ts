@@ -1,13 +1,19 @@
 // Job queue Worker (ADR-0008 queue plane). Schedulers only enqueue; this Worker's queue consumer
 // runs each job's target with retries, and after max_retries the message moves to jobs-dlq.
-// The jobs-dlq consumer never runs a job again: it clears a parked job once a later run of the
-// same workflow has succeeded, and keeps it (so /healthz stays 503) until then, re-parking a copy
-// before queue retention could drop it.
+// The DLQ consumer hands failed slots to durable job state. The cron checks a saved run receipt
+// for recovery. When capture is unavailable, the consumer retries and refreshes the parked message
+// before queue retention can remove it.
 
-import * as Sentry from '@sentry/cloudflare';
-import { sentryOptions } from './sentry.js';
-import { findJob, jobDueAt, jobMinutes, jobsDueAt, type JobDef } from './jobs.js';
+import { findJob, jobsDueAt, jobTargetIdentity, type JobDef } from './jobs.js';
 import { GitHubAppError, appConfigured, dropInstallationToken, githubHeaders, githubToken } from './github-app.js';
+import type { DispatchReceipt } from './dlq-state.js';
+
+export interface DlqRecovery {
+  outstandingCount(): Promise<number>;
+  rememberFailure(jobName: string, slot: number, target: string): Promise<void>;
+  rememberDispatch(jobName: string, receipt: DispatchReceipt, target: string): Promise<void>;
+  recheckDue(): Promise<void>;
+}
 
 export interface QueueLike {
   send(body: unknown, options?: { contentType?: 'json'; delaySeconds?: number }): Promise<unknown>;
@@ -17,6 +23,9 @@ export interface QueueLike {
 export interface Env {
   JOBS_QUEUE: QueueLike;
   JOBS_DLQ?: QueueLike;
+  DLQ_STATE?: { getByName(name: string): DlqRecovery };
+  DLQ_STATE_REQUIRED?: string;
+  DLQ_CAPTURE_ENABLED?: string;
   JOBS_TOKEN?: string;
   GITHUB_DISPATCH_TOKEN?: string;
   // GitHub App (both set = App installation tokens win over GITHUB_DISPATCH_TOKEN; src/github-app.ts).
@@ -51,6 +60,17 @@ export const DLQ_RESEND_AFTER_MS = 18 * 3600_000;
 export const DLQ_QUEUE = 'jobs-dlq';
 export const TARGET_TIMEOUT_MS = 15_000;
 const MAX_BODY_BYTES = 4 * 1024;
+const RECEIPT_API_VERSION = '2026-03-10';
+
+function recoveryState(env: Env): DlqRecovery | undefined {
+  const state = env.DLQ_STATE?.getByName('jobs');
+  if (!state && env.DLQ_STATE_REQUIRED === 'true') throw new Error('DLQ state binding unavailable');
+  return state;
+}
+
+function validCount(count: unknown): count is number {
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0;
+}
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -82,7 +102,12 @@ export function jobEnvelope(job: JobDef, id: string, occurredAt: Date, producer:
   };
 }
 
-export type JobEnvelope = ReturnType<typeof jobEnvelope>;
+export type JobEnvelope = ReturnType<typeof jobEnvelope> & { job_target?: string };
+
+function enqueueJob(env: Env, job: JobDef, id: string, slot: Date, producer: string): Promise<unknown> {
+  const message: JobEnvelope = { ...jobEnvelope(job, id, slot, producer), job_target: jobTargetIdentity(job.target) };
+  return env.JOBS_QUEUE.send(message, { contentType: 'json' });
+}
 
 async function handleEnqueue(request: Request, env: Env): Promise<Response> {
   if (!env.JOBS_TOKEN) return reject(503, 'not_configured');
@@ -101,20 +126,30 @@ async function handleEnqueue(request: Request, env: Env): Promise<Response> {
   const job = typeof name === 'string' ? findJob(name) : undefined;
   if (!job) return reject(404, 'unknown_job');
   const id = `${job.name}:manual:${crypto.randomUUID()}`;
-  await env.JOBS_QUEUE.send(jobEnvelope(job, id, new Date(), 'enqueue-api'), { contentType: 'json' });
+  await enqueueJob(env, job, id, new Date(), 'enqueue-api');
   return json({ queued: true, id }, 202);
 }
 
 async function handleHealth(env: Env): Promise<Response> {
-  let dlqBacklog: number | null = null;
+  let backlog: number | null = null;
   try {
-    dlqBacklog = env.JOBS_DLQ?.metrics ? (await env.JOBS_DLQ.metrics()).backlogCount : null;
+    const count = (await env.JOBS_DLQ?.metrics?.())?.backlogCount;
+    if (validCount(count)) backlog = count;
   } catch {
-    dlqBacklog = null;
+    // Keep the queue count unknown when metrics are unavailable.
   }
-  // A parked job means a failed job: answer 503 so the uptime Worker alerts on Telegram.
-  if (dlqBacklog !== null && dlqBacklog > 0) return json({ ok: false, dlq_backlog: dlqBacklog }, 503);
-  return json({ ok: true, dlq_backlog: dlqBacklog });
+  if (!env.DLQ_STATE && env.DLQ_STATE_REQUIRED !== 'true') {
+    return json({ ok: backlog === 0, dlq_backlog: backlog }, backlog === 0 ? 200 : 503);
+  }
+  let unresolved: number | null = null;
+  try {
+    const count = await recoveryState(env)?.outstandingCount();
+    if (validCount(count)) unresolved = count;
+  } catch {
+    // Keep the durable count unknown when the binding or storage is unavailable.
+  }
+  const ok = backlog === 0 && unresolved === 0;
+  return json({ ok, dlq_backlog: backlog, unresolved_jobs: unresolved }, ok ? 200 : 503);
 }
 
 export async function handleRequest(request: Request, env: Env): Promise<Response> {
@@ -132,8 +167,9 @@ export async function handleScheduled(scheduledTime: number, env: Env): Promise<
   const slot = new Date(Math.floor(scheduledTime / 60_000) * 60_000);
   const jobs = jobsDueAt(slot);
   for (const job of jobs) {
-    await env.JOBS_QUEUE.send(jobEnvelope(job, `${job.name}:${slot.toISOString()}`, slot, 'jobs-cron'), { contentType: 'json' });
+    await enqueueJob(env, job, `${job.name}:${slot.toISOString()}`, slot, 'jobs-cron');
   }
+  await recoveryState(env)?.recheckDue();
   return jobs.length;
 }
 
@@ -146,34 +182,80 @@ function rejectedToken(res: Response, env: Env, repo: string, token: string): vo
 // Returns true when the target accepted the job.
 export async function runJob(job: JobDef, message: JobEnvelope, env: Env): Promise<boolean> {
   const target = job.target;
+  const identity = jobTargetIdentity(target);
+  if (message.job_target !== undefined && message.job_target !== identity) return false;
   if (target.kind === 'github_workflow') {
     const token = await githubToken(env, target.repo);
     if (!token) return false;
+    const state = recoveryState(env);
+    const headers: Record<string, string> = { ...githubHeaders(token), 'content-type': 'application/json' };
+    if (state) headers['x-github-api-version'] = RECEIPT_API_VERSION;
     const res = await fetch(`https://api.github.com/repos/${target.repo}/actions/workflows/${target.workflow}/dispatches`, {
       method: 'POST',
-      headers: { ...githubHeaders(token), 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify(target.inputs ? { ref: target.ref, inputs: target.inputs } : { ref: target.ref }),
       signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
     });
     rejectedToken(res, env, target.repo, token);
-    return res.status === 204;
+    if (res.status === 204) return true;
+    if (!state || res.status !== 200) return false;
+    try {
+      const body = (await res.json()) as { workflow_run_id?: unknown } | null;
+      const runId = body?.workflow_run_id;
+      const slot = Date.parse(message.occurred_at);
+      if (validCount(runId) && runId > 0 && Number.isSafeInteger(slot)) {
+        await state.rememberDispatch(job.name, { slot, runId }, identity);
+      } else {
+        console.warn('jobs: accepted dispatch has no usable recovery receipt', job.name);
+      }
+    } catch {
+      console.warn('jobs: accepted dispatch receipt unavailable', job.name);
+    }
+    // GitHub accepted the dispatch. A lost receipt leaves recovery pending.
+    return true;
   }
   const token = env[target.tokenSecret];
   if (!token) return false;
+  const { job_target, ...envelope } = message;
   const res = await fetch(target.url, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'idempotency-key': message.id },
-    body: JSON.stringify(message),
+    body: JSON.stringify(envelope),
     signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
   });
   return res.ok;
 }
 
+export async function readReceiptStatus(job: JobDef, runId: number, env: Env): Promise<'waiting' | 'succeeded' | 'failed'> {
+  const target = job.target;
+  if (target.kind !== 'github_workflow') return 'failed';
+  const token = await githubToken(env, target.repo);
+  if (!token) return 'waiting';
+  const response = await fetch(`https://api.github.com/repos/${target.repo}/actions/runs/${runId}`, {
+    headers: githubHeaders(token),
+    signal: AbortSignal.timeout(TARGET_TIMEOUT_MS),
+  });
+  rejectedToken(response, env, target.repo, token);
+  if (!response.ok) return 'waiting';
+  const run = (await response.json()) as {
+    id?: unknown; path?: unknown; head_branch?: unknown; event?: unknown; status?: unknown; conclusion?: unknown;
+  } | null;
+  const matches = run?.id === runId
+    && typeof run.path === 'string'
+    && run.path.split('@', 1)[0] === `.github/workflows/${target.workflow}`
+    && run.head_branch === target.ref
+    && run.event === 'workflow_dispatch';
+  if (!matches) return 'failed';
+  if (run.status !== 'completed') return 'waiting';
+  return run.conclusion === 'success' ? 'succeeded' : 'failed';
+}
+
 // True when a run of the job's workflow on its ref, created at or after the parked slot, succeeded.
-// http jobs have no run history to read, so they stay parked until the message expires.
+// HTTP jobs have no run history to read and stay parked until an operator clears them.
 export async function laterRunSucceeded(job: JobDef, message: JobEnvelope, env: Env): Promise<boolean> {
   const target = job.target;
   if (target.kind !== 'github_workflow') return false;
+  if (message.job_target !== undefined && message.job_target !== jobTargetIdentity(target)) return false;
   const slot = new Date(message.occurred_at);
   if (Number.isNaN(slot.getTime())) return false;
   const token = await githubToken(env, target.repo);
@@ -197,41 +279,11 @@ export async function laterRunSucceeded(job: JobDef, message: JobEnvelope, env: 
   return typeof body.total_count === 'number' && body.total_count > 0;
 }
 
-// A newer scheduled slot this old has either been dispatched (the queue dispatch works again) or
-// is parked itself and carries the alert, so the older parked slot is redundant, but it is only
-// dropped while other messages stay parked (otherParked).
-export const DLQ_LATER_SLOT_GRACE_MS = 3600_000;
-// Bounds the minute scan; a weekly job always has a newer slot within 8 days.
-const LATER_SLOT_SCAN_MS = 8 * 86400_000;
-
-export function hasLaterSlot(job: JobDef, slot: Date, now = Date.now()): boolean {
-  const until = Math.min(now - DLQ_LATER_SLOT_GRACE_MS, slot.getTime() + LATER_SLOT_SCAN_MS);
-  const first = Math.floor(slot.getTime() / 60_000) * 60_000 + 60_000;
-  const minutes = jobMinutes(job);
-  if (minutes.size === 0) return false;
-  for (let t = first; t <= until; t += 60_000) {
-    // Only build a Date on minutes the cron can match (Workers Free: 10 ms CPU per invocation).
-    if (minutes.has((t / 60_000) % 60) && jobDueAt(job, new Date(t))) return true;
-  }
-  return false;
-}
-
 export function dlqRecheckDelay(occurredAt: string, now = Date.now()): number {
   const slot = Date.parse(occurredAt);
   if (Number.isNaN(slot)) return DLQ_MAX_RECHECK_SECONDS;
   const half = Math.floor((now - slot) / 2000);
   return Math.min(DLQ_MAX_RECHECK_SECONDS, Math.max(DLQ_MIN_RECHECK_SECONDS, half));
-}
-
-// True when jobs-dlq holds messages besides this one, so dropping it cannot turn /healthz green.
-// A later slot on the schedule is no proof by itself: the cron or the `jobs` queue may be stuck.
-async function otherParked(env: Env): Promise<boolean> {
-  try {
-    const metrics = env.JOBS_DLQ?.metrics ? await env.JOBS_DLQ.metrics() : null;
-    return metrics !== null && metrics.backlogCount > 1;
-  } catch {
-    return false;
-  }
 }
 
 // A GitHubAppError message carries only an HTTP status and owner/repo (never a key or token), so
@@ -249,21 +301,24 @@ async function handleDeadLetters(batch: MessageBatchLike<JobEnvelope>, env: Env)
       message.ack();
       continue;
     }
-    let cleared = false;
+    let canAck = false;
     try {
-      cleared = await laterRunSucceeded(job, message.body, env);
+      const state = recoveryState(env);
+      if (state) {
+        if (env.DLQ_CAPTURE_ENABLED === 'true') {
+          const slot = Date.parse(message.body.occurred_at);
+          if (!Number.isSafeInteger(slot)) throw new Error('missing DLQ slot time');
+          await state.rememberFailure(job.name, slot, message.body.job_target ?? jobTargetIdentity(job.target));
+          canAck = true;
+        }
+      } else if (await laterRunSucceeded(job, message.body, env)) {
+        console.log('jobs-dlq: cleared, a later run succeeded', message.body.id);
+        canAck = true;
+      }
     } catch (err) {
       logAppError('jobs-dlq', err);
-      cleared = false;
     }
-    if (cleared) {
-      console.log('jobs-dlq: cleared, a later run succeeded', message.body.id);
-      message.ack();
-      continue;
-    }
-    const slot = new Date(message.body.occurred_at);
-    if (!Number.isNaN(slot.getTime()) && hasLaterSlot(job, slot) && (await otherParked(env))) {
-      console.log('jobs-dlq: superseded by a newer slot', message.body.id);
+    if (canAck) {
       message.ack();
       continue;
     }
@@ -307,21 +362,3 @@ export async function handleQueue(batch: MessageBatchLike<JobEnvelope>, env: Env
     else message.retry({ delaySeconds: RETRY_DELAY_SECONDS * message.attempts });
   }
 }
-
-interface ScheduledControllerLike {
-  readonly cron: string;
-  readonly scheduledTime: number;
-}
-
-// Uncaught errors reach Sentry when SENTRY_DSN is set (errors only; see src/sentry.ts).
-export default Sentry.withSentry((env: Env) => sentryOptions(env), {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return handleRequest(request, env);
-  },
-  async scheduled(controller: ScheduledControllerLike, env: Env): Promise<void> {
-    await handleScheduled(controller.scheduledTime, env);
-  },
-  queue(batch: MessageBatchLike<JobEnvelope>, env: Env): Promise<void> {
-    return handleQueue(batch, env);
-  },
-});
